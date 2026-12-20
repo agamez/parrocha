@@ -3187,7 +3187,7 @@ private:
         // The URW base-35 clones (.t1 + .afm): $PARROCHA_FONTS, the directory fixed at build time
         // (PARROCHA_FETCH_FONTS / PARROCHA_FONT_DIR), then the usual Linux and Homebrew places.
         static const std::string dir = [] {
-            if (const char *e = getenv("PARROCHA_FONTS")) return std::string(e);
+            if (const char *e = getenv("PARROCHA_FONTS"); e && *e) return std::string(e);
             const char *cands[] = {
 #ifdef PARROCHA_FONT_DIR
                 PARROCHA_FONT_DIR,

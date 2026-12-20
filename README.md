@@ -10,7 +10,8 @@ fidelity, stability and conformance.
 
 ## Building
 
-Requirements: CMake ≥ 3.25 and a C++23 compiler (clang ≥ 17 or GCC ≥ 13; Apple clang from Xcode 15 or later).
+Requirements: CMake ≥ 3.25 and a C++23 compiler with `std::expected`: GCC ≥ 13, Apple clang from Xcode 15 or
+later, or clang ≥ 19 (clang 18 and older cannot use libstdc++'s `<expected>`).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
