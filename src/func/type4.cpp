@@ -1,0 +1,1580 @@
+#include "type4.hpp"
+
+#include <algorithm>
+#include <atomic>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define PARROCHA_AVX2 1
+#endif
+#include <cmath>
+#include <limits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <unordered_map>
+
+namespace parrocha {
+namespace {
+
+// ------------------------------------------------------------------------------------------ parsing
+
+enum class Op : u8 {
+    // leaves
+    Slot, Const,
+    // unary
+    Abs, Neg, Ceil, Floor, Round, Trunc, Cvi, Sqrt, Sin, Cos, Ln, Log, Not, NotBool,
+    // binary
+    Add, Sub, Mul, Div, Idiv, Mod, Atan, Exp, Eq, Ne, Gt, Ge, Lt, Le, And, Or, Xor, AndBool, OrBool, XorBool,
+    Shift,
+    // ternary
+    Select,
+    // instruction-only (never graph nodes)
+    ModK,     // a mod k, k a non-zero integer constant
+    MulAddK,  // a·b + kb (fused Mul, Add-immediate on the same register)
+    AddModK,  // (a + b) mod k, b or immediate kb (fused Add, ModK on the same register)
+    // int32 forms (integer register file), chosen by range analysis where they are exact
+    IAdd, ISub, IMul, IMulAddK, IAddModK, IModK, INeg,
+    ICvi,  // RI[d] = trunc(R[a])
+    IToD,  // R[d] = RI[a]
+};
+
+bool commutative(Op o) {
+    return o == Op::Add || o == Op::Mul || o == Op::Eq || o == Op::Ne || o == Op::And || o == Op::Or ||
+           o == Op::Xor || o == Op::AndBool || o == Op::OrBool || o == Op::XorBool;
+}
+
+enum class Ty : u8 { Real, Int, Bool };
+
+struct Node {
+    Op op;
+    Ty ty;
+    u32 a = 0, b = 0, c = 0;
+    double k = 0;  // Const value / Slot index
+};
+
+struct Item {  // parsed program element
+    enum Kind : u8 { Num, Word, If, IfElse } kind;
+    double num = 0;
+    bool is_int = false;
+    std::string_view word;
+    u32 p1 = 0, p2 = 0;  // procedure indices
+};
+
+struct Parsed {
+    std::vector<std::vector<Item>> procs;  // procs[0] is the top level
+};
+
+Result<u32> parse_proc(Bytes b, size_t &i, Parsed &out, int depth) {
+    if (depth > 100) return fail(Err::Budget, "type 4 nesting too deep");
+    u32 me = u32(out.procs.size());
+    out.procs.emplace_back();
+    std::vector<u32> pending;  // procedures seen and not yet consumed by if/ifelse
+    for (;;) {
+        while (i < b.n && is_white(b.p[i])) i++;
+        if (i >= b.n) return fail(Err::Syntax, "type 4: unterminated procedure");
+        u8 c = b.p[i];
+        if (c == '}') {
+            i++;
+            if (!pending.empty()) return fail(Err::Syntax, "type 4: procedure without if");
+            return me;
+        }
+        if (c == '{') {
+            i++;
+            TRY(p, parse_proc(b, i, out, depth + 1));
+            pending.push_back(p);
+            continue;
+        }
+        if (c == '%') {
+            while (i < b.n && b.p[i] != '\n' && b.p[i] != '\r') i++;
+            continue;
+        }
+        size_t s = i;
+        while (i < b.n && !is_white(b.p[i]) && b.p[i] != '{' && b.p[i] != '}' && b.p[i] != '%') i++;
+        std::string_view w(reinterpret_cast<const char *>(b.p + s), i - s);
+        if (w.empty()) return fail(Err::Syntax, "type 4: bad token");
+        Item it{};
+        if (w == "if") {
+            if (pending.size() != 1) return fail(Err::Syntax, "type 4: if needs one procedure");
+            it.kind = Item::If;
+            it.p1 = pending[0];
+            pending.clear();
+        } else if (w == "ifelse") {
+            if (pending.size() != 2) return fail(Err::Syntax, "type 4: ifelse needs two procedures");
+            it.kind = Item::IfElse;
+            it.p1 = pending[0];
+            it.p2 = pending[1];
+            pending.clear();
+        } else {
+            if (!pending.empty()) return fail(Err::Syntax, "type 4: stray procedure");
+            char *e = nullptr;
+            std::string tmp(w);
+            double v = strtod(tmp.c_str(), &e);
+            if (e && *e == 0 && (std::isdigit(u8(w[0])) || w[0] == '-' || w[0] == '+' || w[0] == '.')) {
+                it.kind = Item::Num;
+                it.num = v;
+                it.is_int = tmp.find_first_of(".eE") == std::string::npos;
+            } else {
+                it.kind = Item::Word;
+                it.word = w;
+            }
+        }
+        // Items are appended after nested parses, so re-index (the vector may have grown).
+        out.procs[me].push_back(it);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ symbolic compile
+
+struct NodeKey {
+    Op op;
+    u32 a, b, c;
+    u64 kbits;
+    bool operator==(const NodeKey &o) const {
+        return op == o.op && a == o.a && b == o.b && c == o.c && kbits == o.kbits;
+    }
+};
+struct NodeKeyHash {
+    size_t operator()(const NodeKey &k) const {
+        u64 h = u64(k.op) * 0x9E3779B97F4A7C15ull;
+        h ^= (u64(k.a) + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2));
+        h ^= (u64(k.b) + 0x8CB92BA72F3D8DD7ull + (h << 6) + (h >> 2));
+        h ^= (u64(k.c) + 0xA24BAED4963EE407ull + (h << 6) + (h >> 2));
+        h ^= (k.kbits + (h << 6) + (h >> 2));
+        return size_t(h);
+    }
+};
+
+struct Graph {
+    std::vector<Node> nodes;
+    std::vector<u64> deps;  // stack slots (bit i = slot i, slots ≥ 63 share bit 63) each node depends on
+    std::unordered_map<NodeKey, u32, NodeKeyHash> memo;
+
+    u32 add(Op op, Ty ty, u32 a = 0, u32 b = 0, u32 c = 0, double k = 0) {
+        if (commutative(op) && a > b) std::swap(a, b);
+        u64 kb;
+        std::memcpy(&kb, &k, 8);
+        NodeKey key{op, a, b, c, kb};
+        auto it = memo.find(key);
+        if (it != memo.end()) return it->second;
+        u32 id = u32(nodes.size());
+        nodes.push_back({op, ty, a, b, c, k});
+        u64 dp = 0;
+        if (op == Op::Slot) dp = u64(1) << std::min(63, int(k));
+        else if (op != Op::Const) {
+            int ar = op == Op::Select ? 3 : (op >= Op::Add ? 2 : 1);
+            dp = deps[a];
+            if (ar >= 2) dp |= deps[b];
+            if (ar >= 3) dp |= deps[c];
+        }
+        deps.push_back(dp);
+        memo.emplace(key, id);
+        return id;
+    }
+    u32 cnst(double v, Ty ty) { return add(Op::Const, ty, 0, 0, 0, v); }
+    u32 slot(int i) { return add(Op::Slot, Ty::Real, 0, 0, 0, double(i)); }
+    bool is_const(u32 n) const { return nodes[n].op == Op::Const; }
+};
+
+double eval1(Op op, double x, double y, double z);
+
+struct Compiler {
+    Graph &g;
+    const Parsed &P;
+    u64 budget = 1ull << 26;
+
+    Result<bool> fail_underflow() { return fail(Err::Syntax, "type 4: stack underflow"); }
+
+    u32 unary(Op op, Ty ty, u32 a) {
+        if (g.is_const(a)) return g.cnst(eval1(op, g.nodes[a].k, 0, 0), ty);
+        return g.add(op, ty, a);
+    }
+    u32 binary(Op op, Ty ty, u32 a, u32 b) {
+        if (g.is_const(a) && g.is_const(b)) return g.cnst(eval1(op, g.nodes[a].k, g.nodes[b].k, 0), ty);
+        return g.add(op, ty, a, b);
+    }
+    // Comparisons are canonicalised: gt → lt with swapped operands, ge → le.
+    u32 compare(std::string_view w, u32 a, u32 b) {
+        if (w == "gt") return binary(Op::Lt, Ty::Bool, b, a);
+        if (w == "ge") return binary(Op::Le, Ty::Bool, b, a);
+        if (w == "lt") return binary(Op::Lt, Ty::Bool, a, b);
+        if (w == "le") return binary(Op::Le, Ty::Bool, a, b);
+        if (w == "eq") return binary(Op::Eq, Ty::Bool, a, b);
+        return binary(Op::Ne, Ty::Bool, a, b);
+    }
+
+    Result<bool> run(u32 proc, std::vector<u32> &st, size_t from = 0, size_t to = SIZE_MAX) {
+        const auto &items = P.procs[proc];
+        to = std::min(to, items.size());
+        for (size_t ii = from; ii < to; ii++) {
+            const Item &it = items[ii];
+            if (budget-- == 0) return fail(Err::Budget, "type 4: program too large");
+            if (st.size() > 1000) return fail(Err::Budget, "type 4: stack too deep");
+            if (it.kind == Item::Num) {
+                st.push_back(g.cnst(it.num, it.is_int ? Ty::Int : Ty::Real));
+                continue;
+            }
+            if (it.kind == Item::If || it.kind == Item::IfElse) {
+                if (st.empty()) return fail_underflow();
+                u32 cond = st.back();
+                st.pop_back();
+                std::vector<u32> t = st, e = st;
+                TRYV(run(it.p1, t));
+                if (it.kind == Item::IfElse) TRYV(run(it.p2, e));
+                if (t.size() != e.size()) return fail(Err::Unsupported, "type 4: branches change depth differently");
+                if (g.is_const(cond)) {
+                    st = g.nodes[cond].k != 0 ? t : e;
+                    continue;
+                }
+                for (size_t k = 0; k < t.size(); k++) {
+                    if (t[k] == e[k]) continue;
+                    Ty ty = g.nodes[t[k]].ty == g.nodes[e[k]].ty ? g.nodes[t[k]].ty : Ty::Real;
+                    t[k] = g.add(Op::Select, ty, cond, t[k], e[k]);
+                }
+                st = std::move(t);
+                continue;
+            }
+            TRYV(word(it.word, st));
+        }
+        return true;
+    }
+
+    Result<bool> word(std::string_view w, std::vector<u32> &st) {
+        auto need = [&](size_t n) { return st.size() >= n; };
+        auto pop = [&]() { u32 v = st.back(); st.pop_back(); return v; };
+        auto ty = [&](u32 n) { return g.nodes[n].ty; };
+        auto const_int = [&](u32 n, i64 *out) {
+            if (!g.is_const(n)) return false;
+            double v = g.nodes[n].k;
+            if (!(v == std::floor(v)) || std::fabs(v) > 1e6) return false;
+            *out = i64(v);
+            return true;
+        };
+        // stack operators
+        if (w == "pop") { if (!need(1)) return fail_underflow(); st.pop_back(); return true; }
+        if (w == "dup") { if (!need(1)) return fail_underflow(); st.push_back(st.back()); return true; }
+        if (w == "exch") { if (!need(2)) return fail_underflow(); std::swap(st[st.size() - 1], st[st.size() - 2]); return true; }
+        if (w == "copy") {
+            if (!need(1)) return fail_underflow();
+            i64 n;
+            if (!const_int(pop(), &n) || n < 0) return fail(Err::Unsupported, "type 4: copy count not constant");
+            if (!need(size_t(n))) return fail_underflow();
+            size_t s = st.size() - size_t(n);
+            for (i64 i = 0; i < n; i++) st.push_back(st[s + size_t(i)]);
+            return true;
+        }
+        if (w == "index") {
+            if (!need(1)) return fail_underflow();
+            i64 n;
+            if (!const_int(pop(), &n) || n < 0) return fail(Err::Unsupported, "type 4: index not constant");
+            if (!need(size_t(n) + 1)) return fail_underflow();
+            st.push_back(st[st.size() - 1 - size_t(n)]);
+            return true;
+        }
+        if (w == "roll") {
+            if (!need(2)) return fail_underflow();
+            i64 j, n;
+            if (!const_int(pop(), &j) || !const_int(pop(), &n) || n < 0)
+                return fail(Err::Unsupported, "type 4: roll arguments not constant");
+            if (!need(size_t(n))) return fail_underflow();
+            if (n == 0) return true;
+            j %= n;
+            if (j < 0) j += n;
+            std::rotate(st.end() - n, st.end() - j, st.end());
+            return true;
+        }
+        if (w == "true" || w == "false") { st.push_back(g.cnst(w == "true" ? 1 : 0, Ty::Bool)); return true; }
+        // unary
+        struct U { const char *n; Op op; int ty; };  // ty: 0 real, 1 int, 2 same as input, 3 bool
+        static const U un[] = {{"abs", Op::Abs, 2},   {"neg", Op::Neg, 2},     {"ceiling", Op::Ceil, 2},
+                               {"floor", Op::Floor, 2}, {"round", Op::Round, 2}, {"truncate", Op::Trunc, 2},
+                               {"cvi", Op::Cvi, 1},   {"cvr", Op::Abs, 0},     {"sqrt", Op::Sqrt, 0},
+                               {"sin", Op::Sin, 0},   {"cos", Op::Cos, 0},     {"ln", Op::Ln, 0},
+                               {"log", Op::Log, 0},   {"not", Op::Not, 2}};
+        for (const U &u : un) {
+            if (w != u.n) continue;
+            if (!need(1)) return fail_underflow();
+            u32 a = pop();
+            if (w == "cvr") { st.push_back(a); return true; }  // values are reals already
+            Ty t = u.ty == 0 ? Ty::Real : u.ty == 1 ? Ty::Int : ty(a);
+            Op op = u.op;
+            if (op == Op::Not && ty(a) == Ty::Bool) op = Op::NotBool;
+            st.push_back(unary(op, t, a));
+            return true;
+        }
+        if (w == "eq" || w == "ne" || w == "gt" || w == "ge" || w == "lt" || w == "le") {
+            if (!need(2)) return fail_underflow();
+            u32 b = pop(), a = pop();
+            st.push_back(compare(w, a, b));
+            return true;
+        }
+        struct B { const char *n; Op op; int ty; };  // ty: 0 real, 1 int, 2 int if both int, 3 logic
+        static const B bin[] = {{"add", Op::Add, 2}, {"sub", Op::Sub, 2}, {"mul", Op::Mul, 2},
+                                {"div", Op::Div, 0}, {"idiv", Op::Idiv, 1}, {"mod", Op::Mod, 1},
+                                {"atan", Op::Atan, 0}, {"exp", Op::Exp, 0}, {"and", Op::And, 3},
+                                {"or", Op::Or, 3},   {"xor", Op::Xor, 3}, {"bitshift", Op::Shift, 1}};
+        for (const B &bb : bin) {
+            if (w != bb.n) continue;
+            if (!need(2)) return fail_underflow();
+            u32 b = pop(), a = pop();
+            Op op = bb.op;
+            Ty t = Ty::Real;
+            if (bb.ty == 1) t = Ty::Int;
+            else if (bb.ty == 2) t = ty(a) == Ty::Int && ty(b) == Ty::Int ? Ty::Int : Ty::Real;
+            else if (bb.ty == 3) {
+                bool bo = ty(a) == Ty::Bool && ty(b) == Ty::Bool;
+                t = bo ? Ty::Bool : Ty::Int;
+                if (bo) op = op == Op::And ? Op::AndBool : op == Op::Or ? Op::OrBool : Op::XorBool;
+            }
+            st.push_back(binary(op, t, a, b));
+            return true;
+        }
+        return fail(Err::Unsupported, "type 4: unknown operator");
+    }
+};
+
+inline double ps_round(double x) { return std::floor(x + 0.5); }
+inline double deg(double x) { return std::fmod(x, 360.0) * (3.14159265358979323846 / 180.0); }
+inline double to_i(double x) { return std::isfinite(x) ? std::trunc(x) : 0; }
+
+double eval1(Op op, double x, double y, double z) {
+    switch (op) {
+    case Op::Abs: return std::fabs(x);
+    case Op::Neg: return -x;
+    case Op::Ceil: return std::ceil(x);
+    case Op::Floor: return std::floor(x);
+    case Op::Round: return ps_round(x);
+    case Op::Trunc: return std::trunc(x);
+    case Op::Cvi: return to_i(x);
+    case Op::Sqrt: return std::sqrt(x);
+    case Op::Sin: return std::sin(deg(x));
+    case Op::Cos: return std::cos(deg(x));
+    case Op::Ln: return std::log(x);
+    case Op::Log: return std::log10(x);
+    case Op::Not: return double(~i64(to_i(x)));
+    case Op::NotBool: return x != 0 ? 0 : 1;
+    case Op::Add: return x + y;
+    case Op::Sub: return x - y;
+    case Op::Mul: return x * y;
+    case Op::Div: return x / y;
+    case Op::Idiv: { double b = to_i(y); return b != 0 ? std::trunc(to_i(x) / b) : 0; }
+    case Op::Mod: { double a = to_i(x), b = to_i(y); return b != 0 ? a - std::trunc(a / b) * b : 0; }
+    case Op::Atan: { double a = std::atan2(x, y) * (180.0 / 3.14159265358979323846); return a < 0 ? a + 360 : a; }
+    case Op::Exp: return std::pow(x, y);
+    case Op::Eq: return x == y;
+    case Op::Ne: return x != y;
+    case Op::Gt: return x > y;
+    case Op::Ge: return x >= y;
+    case Op::Lt: return x < y;
+    case Op::Le: return x <= y;
+    case Op::And: return double(i64(to_i(x)) & i64(to_i(y)));
+    case Op::Or: return double(i64(to_i(x)) | i64(to_i(y)));
+    case Op::Xor: return double(i64(to_i(x)) ^ i64(to_i(y)));
+    case Op::AndBool: return (x != 0) && (y != 0);
+    case Op::OrBool: return (x != 0) || (y != 0);
+    case Op::XorBool: return (x != 0) != (y != 0);
+    case Op::Shift: {
+        i64 a = i64(to_i(x)), s = i64(to_i(y));
+        if (s >= 0) return double(i32(u32(a) << std::min<i64>(s, 31)));
+        return double(i32(a) >> std::min<i64>(-s, 31));
+    }
+    case Op::Select: return x != 0 ? y : z;
+    default: return 0;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ programs
+
+struct Instr {
+    Op op;
+    u16 dst, a, b, c;  // registers
+    double k;
+    bool bimm = false;  // operand b is the scalar kb (keeps the constant pool out of the cache)
+    bool nonneg = false;  // IModK / IAddModK: the dividend is proven >= 0 (two of the four fix-ups suffice)
+    double kb = 0;
+};
+
+struct Program {
+    // Registers 0..din-1 hold the incoming stack slots.
+    u16 din = 0, nregs = 0;
+    bool has_if = false, identity_on_false = false;
+    std::vector<Instr> pre, then_, else_;
+    u16 cond = 0;
+    std::vector<u16> out_then, out_else;  // output stack (registers); for straight units out_then only
+    // Cycle detection (Brent, per lane) inside runs of this program: valid when the unit maps a stack of depth din
+    // to the same depth, is the identity on false, and `counters` are slots that only count (c + k when taken,
+    // unchanged otherwise, read by nothing else). The other slots form the state compared bit for bit.
+    bool brent = false;
+    u64 counters = 0;
+    u64 passive = 0;  // slots passed through unchanged on both branches and read by nothing
+};
+
+}  // namespace
+
+struct Type4::Impl {
+    std::vector<Program> programs;
+    std::vector<u32> seq;       // program per unit position
+    std::vector<u32> run_end;   // first position after the run of identical programs starting here
+    u16 max_regs = 0;
+    u16 max_depth = 0;
+    std::vector<double> consts;  // pool, placed at registers [max_regs, max_regs + consts.size())
+    bool has_int = false;        // some instructions use the integer register file
+};
+
+Type4::Type4() = default;
+Type4::~Type4() = default;
+size_t Type4::units() const { return impl->seq.size(); }
+size_t Type4::programs() const { return impl->programs.size(); }
+
+int Type4::batch_hint() const {
+    for (const auto &p : impl->programs)
+        if (p.has_if) return LANES;
+    static const int straight = getenv("PARROCHA_LANES") ? atoi(getenv("PARROCHA_LANES")) : 256;
+    return std::clamp(straight, 8, LANES);
+}
+
+std::unique_ptr<Type4::Scratch> Type4::make_scratch() const {
+    auto s = std::make_unique<Scratch>();
+    s->regs.assign((size_t(impl->max_regs) + impl->consts.size()) * LANES, 0.0);
+    if (impl->has_int) s->iregs.assign(size_t(impl->max_regs) * LANES, 0);
+    for (size_t c = 0; c < impl->consts.size(); c++)
+        std::fill_n(s->regs.begin() + i64((impl->max_regs + c) * LANES), LANES, impl->consts[c]);
+    s->regs2 = s->regs;
+    s->idx.resize(LANES);
+    s->stack[0].assign(size_t(impl->max_depth + 1) * LANES, 0.0);
+    s->stack[1].assign(size_t(impl->max_depth + 1) * LANES, 0.0);
+    return s;
+}
+
+namespace {
+
+constexpr u16 CONST_FLAG = 0x8000;  // register refers to the constant pool (remapped after compilation)
+
+// Linear-scan code generation for one unit: nodes in topological (id) order, registers reused after last use.
+// Constants live in a shared pool (never allocated here), so values like a modulus used by every round do not
+// pin registers across the program.
+struct Gen {
+    const Graph &g;
+    Program &P;
+    std::unordered_map<u32, u16> reg_of;
+    std::vector<u16> free_regs;
+    u16 next = 0;
+    std::unordered_map<u64, u16> *pool;  // constant bits → pool index
+    std::vector<double> *pool_vals;
+
+    u16 alloc() {
+        if (!free_regs.empty()) { u16 r = free_regs.back(); free_regs.pop_back(); return r; }
+        return next++;
+    }
+    static int arity(Op op) { return op == Op::Select ? 3 : (op >= Op::Add ? 2 : 1); }
+
+    u16 reg(u32 n) {
+        const Node &nd = g.nodes[n];
+        if (nd.op == Op::Const) {
+            u64 kb;
+            std::memcpy(&kb, &nd.k, 8);
+            auto it = pool->find(kb);
+            if (it != pool->end()) return it->second;
+            u16 idx = u16(CONST_FLAG | pool_vals->size());
+            pool_vals->push_back(nd.k);
+            pool->emplace(kb, idx);
+            return idx;
+        }
+        return reg_of.at(n);
+    }
+
+    void collect(const std::vector<u32> &roots, std::vector<u32> &order) {
+        std::vector<u32> stack(roots.begin(), roots.end());
+        std::unordered_map<u32, bool> seen;
+        while (!stack.empty()) {
+            u32 n = stack.back();
+            stack.pop_back();
+            const Node &nd = g.nodes[n];
+            if (nd.op == Op::Const || nd.op == Op::Slot || reg_of.count(n) || seen.count(n)) continue;
+            seen.emplace(n, true);
+            order.push_back(n);
+            int ar = arity(nd.op);
+            stack.push_back(nd.a);
+            if (ar >= 2) stack.push_back(nd.b);
+            if (ar >= 3) stack.push_back(nd.c);
+        }
+        std::sort(order.begin(), order.end());  // children have smaller ids than parents
+    }
+
+    // Emits code for `roots`; roots and `live_after` keep their registers.
+    void emit(const std::vector<u32> &roots, std::vector<Instr> &code, const std::vector<u32> &live_after) {
+        std::vector<u32> order;
+        collect(roots, order);
+        std::unordered_map<u32, size_t> last;  // last use (instruction index) of values created here
+        std::unordered_map<u32, bool> created;
+        for (u32 n : order) created.emplace(n, true);
+        for (size_t i = 0; i < order.size(); i++) {
+            const Node &nd = g.nodes[order[i]];
+            int ar = arity(nd.op);
+            last[nd.a] = i;
+            if (ar >= 2) last[nd.b] = i;
+            if (ar >= 3) last[nd.c] = i;
+        }
+        for (u32 r : roots) last.erase(r);
+        for (u32 r : live_after) last.erase(r);
+        for (size_t i = 0; i < order.size(); i++) {
+            u32 n = order[i];
+            const Node &nd = g.nodes[n];
+            int ar = arity(nd.op);
+            Instr in{nd.op, 0, 0, 0, 0, nd.k};
+            in.a = reg(nd.a);
+            if (ar >= 2) in.b = reg(nd.b);
+            if (ar >= 3) in.c = reg(nd.c);
+            u32 ops[3] = {nd.a, ar >= 2 ? nd.b : nd.a, ar >= 3 ? nd.c : nd.a};
+            for (int k = 0; k < ar; k++) {
+                u32 o = ops[k];
+                if (k > 0 && (o == ops[0] || (k == 2 && o == ops[1]))) continue;
+                auto it = last.find(o);
+                if (it == last.end() || it->second != i || !created.count(o)) continue;
+                free_regs.push_back(reg_of.at(o));
+                reg_of.erase(o);
+                last.erase(it);
+            }
+            if (ar == 2 && commutative(nd.op) && g.nodes[nd.a].op == Op::Const && g.nodes[nd.b].op != Op::Const)
+                std::swap(in.a, in.b), std::swap(ops[0], ops[1]);
+            if (ar == 2 && (nd.op == Op::Add || nd.op == Op::Sub || nd.op == Op::Mul || nd.op == Op::Lt ||
+                            nd.op == Op::Le || nd.op == Op::Div)) {
+                u32 bn = commutative(nd.op) && g.nodes[nd.a].op == Op::Const && g.nodes[nd.b].op != Op::Const ? nd.a : nd.b;
+                if (g.nodes[bn].op == Op::Const) {
+                    in.bimm = true;
+                    in.kb = g.nodes[bn].k;
+                }
+            }
+            if (nd.op == Op::Mod && g.nodes[nd.b].op == Op::Const) {
+                double k = std::trunc(g.nodes[nd.b].k);
+                if (k != 0 && std::fabs(k) < 2147483648.0) {
+                    in.op = Op::ModK;
+                    in.k = std::fabs(k);
+                }
+            }
+            in.dst = alloc();
+            reg_of[n] = in.dst;
+            code.push_back(in);
+        }
+    }
+};
+
+}  // namespace
+
+Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, const double *dom_in) {
+    Parsed P;
+    size_t i = 0;
+    while (i < code.n && is_white(code.p[i])) i++;
+    if (i >= code.n || code.p[i] != '{') return fail(Err::Syntax, "type 4: missing {");
+    i++;
+    TRY(top, parse_proc(code, i, P, 0));
+    (void)top;
+    auto fn = std::make_unique<Type4>();
+    fn->impl = std::make_unique<Type4::Impl>();
+    fn->nin = nin;
+    fn->nout = nout;
+    for (int k = 0; k < 2 * std::min(nin, 8); k++) fn->domain[k] = dom_in ? dom_in[k] : (k % 2 ? INFINITY : -INFINITY);
+    const double *domain = fn->domain;
+    auto &I = *fn->impl;
+    Graph g;
+    Compiler C{g, P};
+    // Cut the top level into units ending at each if/ifelse.
+    const auto &items = P.procs[0];
+    size_t depth = size_t(nin);
+    std::unordered_map<std::string, u32> prog_of;  // signature → program
+    std::unordered_map<u64, u16> pool;
+    std::vector<double> pool_vals;
+    size_t from = 0;
+    while (from <= items.size()) {
+        size_t to = from;
+        while (to < items.size() && items[to].kind != Item::If && items[to].kind != Item::IfElse) to++;
+        bool has_if = to < items.size();
+        size_t end = has_if ? to + 1 : to;
+        if (end == from) break;
+        // Symbolic run on slots.
+        std::vector<u32> st;
+        for (size_t s = 0; s < depth; s++) st.push_back(g.slot(int(s)));
+        u32 cond = 0;
+        std::vector<u32> t, e;
+        TRYV(C.run(0, st, from, to));
+        if (has_if) {
+            if (st.empty()) return fail(Err::Syntax, "type 4: stack underflow");
+            cond = st.back();
+            st.pop_back();
+            t = st;
+            e = st;
+            TRYV(C.run(items[to].p1, t));
+            if (items[to].kind == Item::IfElse) TRYV(C.run(items[to].p2, e));
+            if (t.size() != e.size()) return fail(Err::Unsupported, "type 4: branches change depth differently");
+        } else {
+            t = st;
+        }
+        // Signature: node ids are canonical across units (hash-consed with slot leaves).
+        std::string sig;
+        auto put = [&](u32 v) { sig.append(reinterpret_cast<const char *>(&v), 4); };
+        put(u32(depth));
+        put(has_if);
+        put(cond);
+        put(u32(t.size()));
+        for (u32 v : t) put(v);
+        if (has_if) for (u32 v : e) put(v);
+        auto it = prog_of.find(sig);
+        u32 pid;
+        if (it != prog_of.end()) {
+            pid = it->second;
+        } else {
+            Program pr;
+            pr.din = u16(depth);
+            pr.has_if = has_if;
+            Gen gen{g, pr, {}, {}, u16(depth), &pool, &pool_vals};
+            for (size_t s = 0; s < depth; s++) gen.reg_of[g.slot(int(s))] = u16(s);
+            if (has_if && !g.is_const(cond)) {
+                gen.emit({cond}, pr.pre, {});
+                pr.cond = gen.reg(cond);
+                auto after_pre = gen.reg_of;  // else may only rely on values computed by pre
+                gen.emit(t, pr.then_, {cond});
+                for (u32 v : t) pr.out_then.push_back(gen.reg(v));
+                gen.reg_of = std::move(after_pre);
+                // then's outputs keep their registers: they are not in the free list, so else cannot clobber them
+                gen.emit(e, pr.else_, {cond});
+                for (u32 v : e) pr.out_else.push_back(gen.reg(v));
+                pr.identity_on_false = e.size() == depth;
+                for (size_t s = 0; pr.identity_on_false && s < e.size(); s++)
+                    if (e[s] != g.slot(int(s))) pr.identity_on_false = false;
+                if (pr.identity_on_false && t.size() == depth && depth > 0 && depth < 63) {
+                    pr.brent = true;
+                    for (size_t c = 0; c < depth; c++) {
+                        u64 bit = u64(1) << c;
+                        const Node &tn = g.nodes[t[c]];
+                        bool counting = tn.op == Op::Add && g.deps[t[c]] == bit &&
+                                        ((g.nodes[tn.a].op == Op::Slot && g.nodes[tn.b].op == Op::Const) ||
+                                         (g.nodes[tn.b].op == Op::Slot && g.nodes[tn.a].op == Op::Const));
+                        if (counting) {
+                            double k = g.nodes[tn.a].op == Op::Const ? g.nodes[tn.a].k : g.nodes[tn.b].k;
+                            counting = k == std::trunc(k) && std::fabs(k) < 1e6;
+                        }
+                        bool read = (g.deps[cond] & bit) != 0;
+                        for (size_t o = 0; o < depth && !read; o++)
+                            if (o != c && (g.deps[t[o]] & bit)) read = true;
+                        if (read) continue;
+                        if (counting) pr.counters |= bit;
+                        else if (t[c] == g.slot(int(c))) pr.passive |= bit;
+                    }
+                }
+            } else {
+                std::vector<u32> outs = has_if ? (g.nodes[cond].k != 0 ? t : e) : t;
+                pr.has_if = false;
+                gen.emit(outs, pr.then_, {});
+                for (u32 v : outs) pr.out_then.push_back(gen.reg(v));
+            }
+            pr.nregs = gen.next;
+            if (pr.nregs > 4000 || pool_vals.size() > 16000) return fail(Err::Budget, "type 4: too many registers");
+            pid = u32(I.programs.size());
+            I.programs.push_back(std::move(pr));
+            prog_of.emplace(std::move(sig), pid);
+        }
+        const Program &pr = I.programs[pid];
+        I.seq.push_back(pid);
+        I.max_regs = std::max(I.max_regs, pr.nregs);
+        I.max_depth = std::max<u16>(I.max_depth, std::max<u16>(pr.din, u16(t.size())));
+        depth = t.size();
+        if (depth > 1000) return fail(Err::Budget, "type 4: stack too deep");
+        // Keep the graph from growing without bound across distinct units.
+        if (g.nodes.size() > (1u << 24)) return fail(Err::Budget, "type 4: program too large");
+        from = end;
+        if (!has_if) break;
+    }
+    if (depth != size_t(nout)) return fail(Err::Syntax, "type 4: wrong number of outputs");
+    // Constant pool lives after the largest register file.
+    // Only constants read as registers get a pool row (LANES doubles each): immediates (bimm, ModK) do not.
+    std::vector<i32> pool_map(pool_vals.size(), -1);
+    std::vector<double> pool_used;
+    auto use = [&](u16 r) {
+        if (!(r & CONST_FLAG)) return;
+        i32 &m = pool_map[r & ~CONST_FLAG];
+        if (m < 0) { m = i32(pool_used.size()); pool_used.push_back(pool_vals[r & ~CONST_FLAG]); }
+    };
+    for (const Program &pr : I.programs) {
+        for (auto *sec : {&pr.pre, &pr.then_, &pr.else_})
+            for (const Instr &in : *sec) {
+                int ar = in.op == Op::Select ? 3 : (in.op >= Op::Add ? 2 : 1);
+                if (in.op == Op::Const) continue;
+                if (ar >= 1) use(in.a);
+                if (ar >= 2 && !in.bimm && in.op != Op::ModK) use(in.b);
+                if (ar >= 3) use(in.c);
+            }
+        use(pr.cond);
+        for (u16 r : pr.out_then) use(r);
+        for (u16 r : pr.out_else) use(r);
+    }
+    auto remap = [&](u16 &r) {
+        if (!(r & CONST_FLAG)) return;
+        i32 m = pool_map[r & ~CONST_FLAG];
+        r = m >= 0 ? u16(I.max_regs + u32(m)) : 0;  // unused: never read
+    };
+    for (Program &pr : I.programs) {
+        for (auto *sec : {&pr.pre, &pr.then_, &pr.else_})
+            for (Instr &in : *sec) { remap(in.a); remap(in.b); remap(in.c); }
+        remap(pr.cond);
+        for (u16 &r : pr.out_then) remap(r);
+        for (u16 &r : pr.out_else) remap(r);
+    }
+    I.consts = std::move(pool_used);
+    // Peephole: adjacent instructions chained through one register (the second reads and overwrites it, so the
+    // intermediate has no other reader) fuse into one lane pass. Same operations, same rounding.
+    static const bool no_fuse = getenv("PARROCHA_NOFUSE") != nullptr;
+    size_t fused = 0;
+    if (!no_fuse)
+        for (Program &pr : I.programs)
+            for (auto *sec : {&pr.pre, &pr.then_, &pr.else_}) {
+                std::vector<Instr> outv;
+                outv.reserve(sec->size());
+                for (size_t i = 0; i < sec->size(); i++) {
+                    const Instr &x = (*sec)[i];
+                    if (i + 1 < sec->size()) {
+                        const Instr &y = (*sec)[i + 1];
+                        if (x.op == Op::Mul && !x.bimm && y.op == Op::Add && y.bimm && y.a == x.dst && y.dst == x.dst) {
+                            Instr f = x;
+                            f.op = Op::MulAddK;
+                            f.kb = y.kb;
+                            outv.push_back(f);
+                            i++;
+                            fused++;
+                            continue;
+                        }
+                        if (x.op == Op::Add && y.op == Op::ModK && y.a == x.dst && y.dst == x.dst) {
+                            Instr f = x;
+                            f.op = Op::AddModK;
+                            f.k = y.k;
+                            outv.push_back(f);
+                            i++;
+                            fused++;
+                            continue;
+                        }
+                    }
+                    outv.push_back(x);
+                }
+                *sec = std::move(outv);
+            }
+    if (getenv("PARROCHA_TRAZA") && fused) fprintf(stderr, "type4: %zu fused pairs\n", fused);
+    // Integer lowering (straight single-unit programs): forward interval analysis per register; instructions
+    // whose operands are integers and whose results (and intermediates) stay inside int32 (|v| < 2^24 for mod,
+    // which uses a float quotient) run on the integer register file, 8 lanes per AVX2 op instead of 4. Exact:
+    // the double path computes the same integers.
+    static const bool no_int = getenv("PARROCHA_NOINT") != nullptr;
+    if (!no_int && I.programs.size() == 1 && I.seq.size() == 1 && !I.programs[0].has_if) {
+        Program &pr = I.programs[0];
+        struct RS { double lo = -INFINITY, hi = INFINITY; bool integral = false; u8 loc = 1; };  // loc: 1 D, 2 I
+        std::vector<RS> st(size_t(I.max_regs) + I.consts.size());
+        for (size_t c = 0; c < I.consts.size(); c++) {
+            double k = I.consts[c];
+            st[I.max_regs + c] = {k, k, k == std::trunc(k), 1};
+        }
+        for (u16 k = 0; k < pr.din && k < 8; k++) st[k] = {domain[2 * k], domain[2 * k + 1], false, 1};
+        const double I31 = 2147483647.0, M24 = 16777215.0;
+        auto fits = [&](double lo, double hi, double lim) { return lo >= -lim && hi <= lim; };
+        std::vector<Instr> outv;
+        size_t nint = 0;
+        auto as_int = [&](u16 r) {  // make RI[r] valid
+            if (st[r].loc & 2) return;
+            Instr c{Op::ICvi, r, r, 0, 0, 0};
+            outv.push_back(c);
+            st[r].loc |= 2;
+        };
+        auto as_dbl = [&](u16 r) {
+            if (st[r].loc & 1) return;
+            Instr c{Op::IToD, r, r, 0, 0, 0};
+            outv.push_back(c);
+            st[r].loc |= 1;
+        };
+        auto int_ok = [&](u16 r) { return st[r].integral && fits(st[r].lo, st[r].hi, I31); };
+        for (const Instr &x : pr.then_) {
+            int ar = x.op == Op::Select ? 3 : (x.op >= Op::Add ? 2 : 1);
+            if (x.op == Op::Const) ar = 0;
+            bool b_reg = ar >= 2 && !x.bimm && x.op != Op::ModK;
+            RS A = ar >= 1 ? st[x.a] : RS{}, Bv = b_reg ? st[x.b] : RS{x.kb, x.kb, x.kb == std::trunc(x.kb), 1};
+            RS res;  // double-semantics result range
+            Op iop = Op::Slot;
+            bool nonneg_mod = false;
+            bool ints = ar >= 1 && int_ok(x.a) && (!(ar >= 2) || x.op == Op::ModK || (Bv.integral && fits(Bv.lo, Bv.hi, I31)));
+            auto mulr = [](const RS &p, const RS &q) {
+                double c[4] = {p.lo * q.lo, p.lo * q.hi, p.hi * q.lo, p.hi * q.hi};
+                RS r; r.lo = std::fmin(std::fmin(c[0], c[1]), std::fmin(c[2], c[3]));
+                r.hi = std::fmax(std::fmax(c[0], c[1]), std::fmax(c[2], c[3]));
+                if (std::isnan(r.lo) || std::isnan(r.hi)) r.lo = -INFINITY, r.hi = INFINITY;
+                r.integral = p.integral && q.integral; return r;
+            };
+            auto modr = [&](const RS &v, double K) {
+                RS r; r.integral = true;
+                r.lo = v.lo >= 0 ? 0 : -(K - 1); r.hi = v.hi <= 0 ? 0 : K - 1;
+                return r;
+            };
+            switch (x.op) {
+            case Op::Const: res = {x.k, x.k, x.k == std::trunc(x.k), 1}; break;
+            case Op::Cvi:
+                res = {std::trunc(A.lo), std::trunc(A.hi), true, 1};
+                if (!std::isfinite(A.lo) || !std::isfinite(A.hi)) res = RS{-INFINITY, INFINITY, true, 1};
+                if (fits(A.lo, A.hi, I31)) iop = Op::ICvi;
+                break;
+            case Op::Add: res = {A.lo + Bv.lo, A.hi + Bv.hi, A.integral && Bv.integral, 1}; if (ints) iop = Op::IAdd; break;
+            case Op::Sub: res = {A.lo - Bv.hi, A.hi - Bv.lo, A.integral && Bv.integral, 1}; if (ints) iop = Op::ISub; break;
+            case Op::Mul: res = mulr(A, Bv); if (ints) iop = Op::IMul; break;
+            case Op::Neg: res = {-A.hi, -A.lo, A.integral, 1}; if (ints) iop = Op::INeg; break;
+            case Op::MulAddK: {
+                RS p = mulr(A, st[x.b]);
+                ints = ints && st[x.b].integral && fits(st[x.b].lo, st[x.b].hi, I31) && fits(p.lo, p.hi, I31) && x.kb == std::trunc(x.kb);
+                res = {p.lo + x.kb, p.hi + x.kb, p.integral && x.kb == std::trunc(x.kb), 1};
+                if (ints) iop = Op::IMulAddK;
+                break;
+            }
+            case Op::ModK:
+                res = modr({std::trunc(A.lo), std::trunc(A.hi), true, 1}, x.k);
+                if (ints && fits(A.lo, A.hi, M24)) iop = Op::IModK;
+                nonneg_mod = A.lo >= 0;
+                break;
+            case Op::AddModK: {
+                RS v{A.lo + Bv.lo, A.hi + Bv.hi, true, 1};
+                res = modr(v, x.k);
+                if (ints && fits(v.lo, v.hi, M24)) iop = Op::IAddModK;
+                nonneg_mod = v.lo >= 0;
+                break;
+            }
+            default: res = RS{}; break;
+            }
+            if (!std::isfinite(res.lo) || !std::isfinite(res.hi)) { res.lo = -INFINITY; res.hi = INFINITY; }
+            if (iop != Op::Slot && !fits(res.lo, res.hi, I31)) iop = Op::Slot;
+            if (iop != Op::Slot) {
+                if (iop != Op::ICvi) { as_int(x.a); if (b_reg || x.op == Op::MulAddK) as_int(x.b); }
+                else as_dbl(x.a);
+                Instr y = x;
+                y.op = iop;
+                y.nonneg = nonneg_mod && (iop == Op::IModK || iop == Op::IAddModK);
+                outv.push_back(y);
+                res.loc = 2;
+                nint++;
+            } else {
+                if (ar >= 1) as_dbl(x.a);
+                if (b_reg || x.op == Op::MulAddK) as_dbl(x.b);
+                if (ar >= 3) as_dbl(x.c);
+                outv.push_back(x);
+                res.loc = 1;
+            }
+            st[x.dst] = res;
+        }
+        for (u16 r : pr.out_then) as_dbl(r);
+        if (nint > 0) {
+            pr.then_ = std::move(outv);
+            I.has_int = true;
+        }
+        if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4: %zu instructions in int32\n", nint);
+    }
+
+    if (getenv("PARROCHA_DUMP4")) {
+        for (const Program &pr : I.programs)
+            for (size_t i = 0; i < pr.then_.size() && i < 24; i++) {
+                const Instr &in = pr.then_[i];
+                fprintf(stderr, "  %zu: op %d dst %u a %u b %u c %u k %g bimm %d kb %g\n", i, int(in.op), in.dst, in.a, in.b, in.c, in.k, in.bimm, in.kb);
+            }
+    }
+    if (getenv("PARROCHA_TRAZA")) {
+        size_t hist[64] = {}, total = 0;
+        for (const Program &pr : I.programs)
+            for (auto *sec : {&pr.pre, &pr.then_, &pr.else_})
+                for (const Instr &in : *sec) { hist[size_t(in.op) & 63]++; total++; }
+        fprintf(stderr, "type4 programs: %zu instrs, max_regs %u, consts %zu; by op:", total, I.max_regs, I.consts.size());
+        for (int o = 0; o < 64; o++) if (hist[o]) fprintf(stderr, " %d:%zu", o, hist[o]);
+        fprintf(stderr, "\n");
+        for (size_t q = 0; q < I.programs.size(); q++)
+            fprintf(stderr, "  program %zu: din %u if %d idfalse %d brent %d counters %llx out %zu\n", q, I.programs[q].din,
+                    I.programs[q].has_if, I.programs[q].identity_on_false, I.programs[q].brent,
+                    (unsigned long long)I.programs[q].counters, I.programs[q].out_then.size());
+    }
+    I.run_end.resize(I.seq.size());
+    for (size_t k = I.seq.size(); k-- > 0;)
+        I.run_end[k] = (k + 1 < I.seq.size() && I.seq[k + 1] == I.seq[k]) ? I.run_end[k + 1] : u32(k + 1);
+    if (getenv("PARROCHA_TRAZA")) {
+        fprintf(stderr, "  runs:");
+        int shown = 0;
+        for (size_t k = 0; k < I.seq.size() && shown < 12; k = I.run_end[k], shown++)
+            fprintf(stderr, " [p%u x%zu]", I.seq[k], size_t(I.run_end[k] - k));
+        fprintf(stderr, "\n");
+    }
+    return fn;
+}
+
+namespace {
+
+
+// Vectorisable sin/cos of degrees, for lanes. deg(): exact fmod by 360 (|x| < 2^52) then the same radian
+// conversion as the scalar path. Kernels: fdlibm __kernel_sin/__kernel_cos after a two-step Cody–Waite
+// reduction by π/2 (|rad| < 2π here); results within 1 ulp of libm.
+inline double deg_lane(double x) {
+    double q = std::trunc(x * (1.0 / 360.0));
+    double r = x - q * 360.0;
+    // Bitwise masks, no short-circuit: keeps the lane loop if-converted and vectorised.
+    const bool pos = x >= 0, neg = !pos;
+    r = (pos & (r < 0)) ? r + 360.0 : r;
+    r = (pos & (r >= 360.0)) ? r - 360.0 : r;
+    r = (neg & (r > 0)) ? r - 360.0 : r;
+    r = (neg & (r <= -360.0)) ? r + 360.0 : r;
+    return r * (3.14159265358979323846 / 180.0);
+}
+template <bool want_cos>
+inline double sincos_lane(double x) {
+    constexpr double pio2_1 = 1.57079632673412561417e+00, pio2_2 = 6.07710050630396597660e-11,
+                     pio2_2t = 2.02226624879595063154e-21, invpio2 = 6.36619772367581382433e-01;
+    // Round to nearest even via 1.5·2^52 (same as nearbyint here: |x·2/π| < 2^51 after the degree reduction).
+    constexpr double RND = 6755399441055744.0;
+    double q = (x * invpio2 + RND) - RND;
+    double t = x - q * pio2_1;
+    double w = q * pio2_2;
+    double t2 = t - w;
+    w = q * pio2_2t - ((t - t2) - w);
+    double y0 = t2 - w, y1 = (t2 - y0) - w;
+    double z = y0 * y0;
+    // sin kernel
+    constexpr double S1 = -1.66666666666666324348e-01, S2 = 8.33333333332248946124e-03,
+                     S3 = -1.98412698298579493134e-04, S4 = 2.75573137070700676789e-06,
+                     S5 = -2.50507602534068634195e-08, S6 = 1.58969099521155010221e-10;
+    double v = z * y0;
+    double rs = S2 + z * (S3 + z * (S4 + z * (S5 + z * S6)));
+    double sn = y0 - ((z * (0.5 * y1 - v * rs) - y1) - v * S1);
+    // cos kernel
+    constexpr double C1 = 4.16666666666666019037e-02, C2 = -1.38888888888741095749e-03,
+                     C3 = 2.48015872894767294178e-05, C4 = -2.75573143513906633035e-07,
+                     C5 = 2.08757232129817482790e-09, C6 = -1.13596475577881948265e-11;
+    double rc = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6)))));
+    double hz = 0.5 * z, ww = 1.0 - hz;
+    double cs = ww + (((1.0 - ww) - hz) + (z * rc - y0 * y1));
+    double qm = q - 4.0 * std::floor(q * 0.25);  // quadrant 0..3
+    if constexpr (want_cos) qm = qm + 1.0 >= 4.0 ? qm - 3.0 : qm + 1.0;
+    // Quadrant select without nested branches (if-converted, so the lane loop vectorises): 0 sn, 1 cs, 2 −sn, 3 −cs.
+    const bool odd = (qm == 1.0) | (qm == 3.0);
+    const double sc = odd ? cs : sn;
+    return qm >= 2.0 ? -sc : sc;
+}
+
+#if PARROCHA_AVX2
+// 4 lanes of deg_lane + sincos_lane with AVX2: the same operations in the same order (no FMA), so bit-identical
+// to the scalar kernels. GCC does not if-convert the scalar version into vector code.
+template <bool want_cos>
+inline __m256d sincos_deg4(__m256d x) {
+    const __m256d zero = _mm256_setzero_pd(), c360 = _mm256_set1_pd(360.0);
+    // deg_lane
+    __m256d q = _mm256_round_pd(_mm256_mul_pd(x, _mm256_set1_pd(1.0 / 360.0)), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    __m256d r = _mm256_sub_pd(x, _mm256_mul_pd(q, c360));
+    __m256d pos = _mm256_cmp_pd(x, zero, _CMP_GE_OQ);
+    __m256d neg = _mm256_cmp_pd(x, zero, _CMP_NGE_UQ);  // !(x >= 0), NaN included like the scalar code
+    r = _mm256_blendv_pd(r, _mm256_add_pd(r, c360), _mm256_and_pd(pos, _mm256_cmp_pd(r, zero, _CMP_LT_OQ)));
+    r = _mm256_blendv_pd(r, _mm256_sub_pd(r, c360), _mm256_and_pd(pos, _mm256_cmp_pd(r, c360, _CMP_GE_OQ)));
+    r = _mm256_blendv_pd(r, _mm256_sub_pd(r, c360), _mm256_and_pd(neg, _mm256_cmp_pd(r, zero, _CMP_GT_OQ)));
+    r = _mm256_blendv_pd(r, _mm256_add_pd(r, c360), _mm256_and_pd(neg, _mm256_cmp_pd(r, _mm256_set1_pd(-360.0), _CMP_LE_OQ)));
+    x = _mm256_mul_pd(r, _mm256_set1_pd(3.14159265358979323846 / 180.0));
+    // sincos_lane
+    const __m256d pio2_1 = _mm256_set1_pd(1.57079632673412561417e+00), pio2_2 = _mm256_set1_pd(6.07710050630396597660e-11),
+                  pio2_2t = _mm256_set1_pd(2.02226624879595063154e-21), invpio2 = _mm256_set1_pd(6.36619772367581382433e-01);
+    __m256d qq = _mm256_round_pd(_mm256_mul_pd(x, invpio2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256d t = _mm256_sub_pd(x, _mm256_mul_pd(qq, pio2_1));
+    __m256d w = _mm256_mul_pd(qq, pio2_2);
+    __m256d t2 = _mm256_sub_pd(t, w);
+    w = _mm256_sub_pd(_mm256_mul_pd(qq, pio2_2t), _mm256_sub_pd(_mm256_sub_pd(t, t2), w));
+    __m256d y0 = _mm256_sub_pd(t2, w), y1 = _mm256_sub_pd(_mm256_sub_pd(t2, y0), w);
+    __m256d z = _mm256_mul_pd(y0, y0);
+    auto K = [](double v) { return _mm256_set1_pd(v); };
+    __m256d v = _mm256_mul_pd(z, y0);
+    // rs = S2 + z * (S3 + z * (S4 + z * (S5 + z * S6))), innermost first
+    __m256d rs = _mm256_add_pd(K(-2.50507602534068634195e-08), _mm256_mul_pd(z, K(1.58969099521155010221e-10)));
+    rs = _mm256_add_pd(K(2.75573137070700676789e-06), _mm256_mul_pd(z, rs));
+    rs = _mm256_add_pd(K(-1.98412698298579493134e-04), _mm256_mul_pd(z, rs));
+    rs = _mm256_add_pd(K(8.33333333332248946124e-03), _mm256_mul_pd(z, rs));
+    // sn = y0 - ((z * (0.5 * y1 - v * rs) - y1) - v * S1)
+    __m256d inner = _mm256_sub_pd(_mm256_mul_pd(K(0.5), y1), _mm256_mul_pd(v, rs));
+    __m256d sn = _mm256_sub_pd(y0, _mm256_sub_pd(_mm256_sub_pd(_mm256_mul_pd(z, inner), y1), _mm256_mul_pd(v, K(-1.66666666666666324348e-01))));
+    // rc = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6)))))
+    __m256d rc = _mm256_add_pd(K(2.08757232129817482790e-09), _mm256_mul_pd(z, K(-1.13596475577881948265e-11)));
+    rc = _mm256_add_pd(K(-2.75573143513906633035e-07), _mm256_mul_pd(z, rc));
+    rc = _mm256_add_pd(K(2.48015872894767294178e-05), _mm256_mul_pd(z, rc));
+    rc = _mm256_add_pd(K(-1.38888888888741095749e-03), _mm256_mul_pd(z, rc));
+    rc = _mm256_add_pd(K(4.16666666666666019037e-02), _mm256_mul_pd(z, rc));
+    rc = _mm256_mul_pd(z, rc);
+    __m256d hz = _mm256_mul_pd(K(0.5), z), ww = _mm256_sub_pd(K(1.0), hz);
+    // cs = ww + (((1.0 - ww) - hz) + (z * rc - y0 * y1))
+    __m256d cs = _mm256_add_pd(ww, _mm256_add_pd(_mm256_sub_pd(_mm256_sub_pd(K(1.0), ww), hz),
+                                                 _mm256_sub_pd(_mm256_mul_pd(z, rc), _mm256_mul_pd(y0, y1))));
+    __m256d qm = _mm256_sub_pd(qq, _mm256_mul_pd(K(4.0), _mm256_floor_pd(_mm256_mul_pd(qq, K(0.25)))));
+    if constexpr (want_cos) {
+        __m256d p1 = _mm256_add_pd(qm, K(1.0));
+        qm = _mm256_blendv_pd(p1, _mm256_sub_pd(qm, K(3.0)), _mm256_cmp_pd(p1, K(4.0), _CMP_GE_OQ));
+    }
+    __m256d odd = _mm256_or_pd(_mm256_cmp_pd(qm, K(1.0), _CMP_EQ_OQ), _mm256_cmp_pd(qm, K(3.0), _CMP_EQ_OQ));
+    __m256d sc = _mm256_blendv_pd(sn, cs, odd);
+    return _mm256_blendv_pd(sc, _mm256_sub_pd(zero, sc), _mm256_cmp_pd(qm, K(2.0), _CMP_GE_OQ));
+}
+
+#endif
+
+// Integer a mod B (C semantics: sign of the dividend) for |v| < 2^24: float quotient off by at most one.
+inline i32 imod_lane(i32 v, i32 B, float invf) {
+    i32 q = i32(float(v) * invf);
+    i32 m = v - q * B;
+    const bool pos = v >= 0, neg = !pos;
+    m = (pos & (m < 0)) ? m + B : m;
+    m = (pos & (m >= B)) ? m - B : m;
+    m = (neg & (m > 0)) ? m - B : m;
+    m = (neg & (m <= -B)) ? m + B : m;
+    return m;
+}
+
+// imod_lane for dividends proven >= 0 (half the fix-ups).
+inline i32 imod_lane_nn(i32 v, i32 B, float invf) {
+    i32 q = i32(float(v) * invf);
+    i32 m = v - q * B;
+    m = m < 0 ? m + B : m;
+    m = m >= B ? m - B : m;
+    return m;
+}
+
+#if PARROCHA_AVX2
+// imod_lane on 8 lanes (same result, lane by lane).
+inline __m256i imod8(__m256i v, __m256i B, __m256 invf) {
+    __m256i q = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(v), invf));
+    __m256i m = _mm256_sub_epi32(v, _mm256_mullo_epi32(q, B));
+    const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi32(1);
+    __m256i neg = _mm256_cmpgt_epi32(zero, v);  // v < 0
+    __m256i pos = _mm256_andnot_si256(neg, _mm256_set1_epi32(-1));
+    // pos & m < 0 → m + B
+    m = _mm256_add_epi32(m, _mm256_and_si256(_mm256_and_si256(pos, _mm256_cmpgt_epi32(zero, m)), B));
+    // pos & m >= B → m - B
+    m = _mm256_sub_epi32(m, _mm256_and_si256(_mm256_and_si256(pos, _mm256_cmpgt_epi32(m, _mm256_sub_epi32(B, one))), B));
+    // neg & m > 0 → m - B
+    m = _mm256_sub_epi32(m, _mm256_and_si256(_mm256_and_si256(neg, _mm256_cmpgt_epi32(m, zero)), B));
+    // neg & m <= -B → m + B
+    m = _mm256_add_epi32(m, _mm256_and_si256(_mm256_and_si256(neg, _mm256_cmpgt_epi32(_mm256_sub_epi32(one, B), m)), B));
+    return m;
+}
+
+// imod8 for dividends proven >= 0: the float quotient is off by at most one, either way.
+inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invf) {
+    __m256i q = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(v), invf));
+    __m256i m = _mm256_sub_epi32(v, _mm256_mullo_epi32(q, B));
+    m = _mm256_add_epi32(m, _mm256_and_si256(_mm256_cmpgt_epi32(_mm256_setzero_si256(), m), B));                 // m < 0
+    m = _mm256_sub_epi32(m, _mm256_and_si256(_mm256_cmpgt_epi32(m, _mm256_sub_epi32(B, _mm256_set1_epi32(1))), B));  // m >= B
+    return m;
+}
+
+#endif
+
+// One block of lanes [off, off + n): every instruction is elementwise, so blocks are independent.
+void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI) {
+    constexpr int L = Type4::LANES;
+    for (const Instr &in : code) {
+        if (in.op >= Op::IAdd) {
+            i32 *d = RI + size_t(in.dst) * L + off;
+            const i32 *a = RI + size_t(in.a) * L + off, *b = RI + size_t(in.b) * L + off;
+            const i32 kb = i32(in.kb);
+            const bool imm = in.bimm;
+            switch (in.op) {
+            case Op::IAdd: if (imm) for (int i = 0; i < n; i++) d[i] = a[i] + kb; else for (int i = 0; i < n; i++) d[i] = a[i] + b[i]; break;
+            case Op::ISub: if (imm) for (int i = 0; i < n; i++) d[i] = a[i] - kb; else for (int i = 0; i < n; i++) d[i] = a[i] - b[i]; break;
+            case Op::IMul: if (imm) for (int i = 0; i < n; i++) d[i] = a[i] * kb; else for (int i = 0; i < n; i++) d[i] = a[i] * b[i]; break;
+            case Op::IMulAddK: {
+                int i = 0;
+#if PARROCHA_AVX2
+                const __m256i K = _mm256_set1_epi32(kb);
+                for (; i + 8 <= n; i += 8) {
+                    __m256i va = _mm256_loadu_si256((const __m256i *)(a + i)), vb = _mm256_loadu_si256((const __m256i *)(b + i));
+                    _mm256_storeu_si256((__m256i *)(d + i), _mm256_add_epi32(_mm256_mullo_epi32(va, vb), K));
+                }
+#endif
+                for (; i < n; i++) d[i] = a[i] * b[i] + kb;
+                break;
+            }
+            case Op::INeg: for (int i = 0; i < n; i++) d[i] = -a[i]; break;
+            case Op::IModK: {
+                const i32 B = i32(in.k); const float invf = float(1.0 / in.k);
+#if PARROCHA_AVX2
+                const __m256i VB = _mm256_set1_epi32(B); const __m256 VI = _mm256_set1_ps(invf);
+#endif
+                int i = 0;
+#if PARROCHA_AVX2
+                if (in.nonneg)
+                    for (; i + 8 <= n; i += 8)
+                        _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(_mm256_loadu_si256((const __m256i *)(a + i)), VB, VI));
+                for (; i + 8 <= n; i += 8)
+                    _mm256_storeu_si256((__m256i *)(d + i), imod8(_mm256_loadu_si256((const __m256i *)(a + i)), VB, VI));
+#endif
+                if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i], B, invf);
+                for (; i < n; i++) d[i] = imod_lane(a[i], B, invf);
+                break;
+            }
+            case Op::IAddModK: {
+                const i32 B = i32(in.k); const float invf = float(1.0 / in.k);
+#if PARROCHA_AVX2
+                const __m256i VB = _mm256_set1_epi32(B); const __m256 VI = _mm256_set1_ps(invf);
+#endif
+                int i = 0;
+                if (imm) {
+#if PARROCHA_AVX2
+                    const __m256i K = _mm256_set1_epi32(kb);
+                    if (in.nonneg)
+                        for (; i + 8 <= n; i += 8)
+                            _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)), K), VB, VI));
+                    for (; i + 8 <= n; i += 8)
+                        _mm256_storeu_si256((__m256i *)(d + i), imod8(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)), K), VB, VI));
+#endif
+                    if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i] + kb, B, invf);
+                    for (; i < n; i++) d[i] = imod_lane(a[i] + kb, B, invf);
+                } else {
+#if PARROCHA_AVX2
+                    if (in.nonneg)
+                        for (; i + 8 <= n; i += 8)
+                            _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)),
+                                                                                              _mm256_loadu_si256((const __m256i *)(b + i))), VB, VI));
+                    for (; i + 8 <= n; i += 8)
+                        _mm256_storeu_si256((__m256i *)(d + i), imod8(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)),
+                                                                                       _mm256_loadu_si256((const __m256i *)(b + i))), VB, VI));
+#endif
+                    if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i] + b[i], B, invf);
+                    for (; i < n; i++) d[i] = imod_lane(a[i] + b[i], B, invf);
+                }
+                break;
+            }
+            case Op::ICvi: {
+                const double *ad = R + size_t(in.a) * L + off;
+                for (int i = 0; i < n; i++) d[i] = i32(ad[i]);  // truncation; range proven
+                break;
+            }
+            case Op::IToD: {
+                double *dd = R + size_t(in.dst) * L + off;
+                for (int i = 0; i < n; i++) dd[i] = double(a[i]);
+                break;
+            }
+            default: break;
+            }
+            continue;
+        }
+        double *d = R + size_t(in.dst) * L + off;
+        const double *a = R + size_t(in.a) * L + off, *b = R + size_t(in.b) * L + off, *c = R + size_t(in.c) * L + off;
+        switch (in.op) {
+        case Op::Const: for (int i = 0; i < n; i++) d[i] = in.k; break;
+#define BIN(OP, EXPR)                                                                   \
+        case OP:                                                                        \
+            if (in.bimm) { const double kb = in.kb; for (int i = 0; i < n; i++) { const double bv = kb; d[i] = EXPR; } } \
+            else for (int i = 0; i < n; i++) { const double bv = b[i]; d[i] = EXPR; }  \
+            break;
+        BIN(Op::Add, a[i] + bv)
+        BIN(Op::Sub, a[i] - bv)
+        BIN(Op::Mul, a[i] * bv)
+        BIN(Op::Div, a[i] / bv)
+        BIN(Op::Lt, a[i] < bv ? 1.0 : 0.0)
+        BIN(Op::Le, a[i] <= bv ? 1.0 : 0.0)
+#undef BIN
+        case Op::Eq: for (int i = 0; i < n; i++) d[i] = a[i] == b[i] ? 1.0 : 0.0; break;
+        case Op::Ne: for (int i = 0; i < n; i++) d[i] = a[i] != b[i] ? 1.0 : 0.0; break;
+        case Op::Select: for (int i = 0; i < n; i++) d[i] = a[i] != 0 ? b[i] : c[i]; break;
+        case Op::Neg: for (int i = 0; i < n; i++) d[i] = -a[i]; break;
+        case Op::Abs: for (int i = 0; i < n; i++) d[i] = std::fabs(a[i]); break;
+        case Op::Sqrt: for (int i = 0; i < n; i++) d[i] = std::sqrt(a[i]); break;
+        case Op::Sin:
+        case Op::Cos: {
+            bool odd = false;
+            static const bool scalar_sin = getenv("PARROCHA_SCALARSIN") != nullptr;
+            int i0 = 0;
+#if PARROCHA_AVX2
+            if (!scalar_sin) {
+                const bool cosv = in.op == Op::Cos;
+                for (; i0 + 4 <= n; i0 += 4) {
+                    __m256d x = _mm256_loadu_pd(a + i0);
+                    _mm256_storeu_pd(d + i0, cosv ? sincos_deg4<true>(x) : sincos_deg4<false>(x));
+                }
+                for (int i = 0; i < i0; i++) odd |= !(std::fabs(a[i]) < 4503599627370496.0);
+            }
+#else
+            (void)scalar_sin;
+#endif
+            if (in.op == Op::Cos)
+                for (int i = i0; i < n; i++) {
+                    odd |= !(std::fabs(a[i]) < 4503599627370496.0);
+                    d[i] = sincos_lane<true>(deg_lane(a[i]));
+                }
+            else
+                for (int i = i0; i < n; i++) {
+                    odd |= !(std::fabs(a[i]) < 4503599627370496.0);
+                    d[i] = sincos_lane<false>(deg_lane(a[i]));
+                }
+            if (odd)
+                for (int i = 0; i < n; i++)
+                    if (!(std::fabs(a[i]) < 4503599627370496.0)) d[i] = eval1(in.op, a[i], 0, 0);
+            break;
+        }
+        case Op::Floor: for (int i = 0; i < n; i++) d[i] = std::floor(a[i]); break;
+        case Op::Trunc: for (int i = 0; i < n; i++) d[i] = std::trunc(a[i]); break;
+        case Op::Cvi: for (int i = 0; i < n; i++) d[i] = std::isfinite(a[i]) ? std::trunc(a[i]) : 0; break;
+        case Op::Mod:
+            for (int i = 0; i < n; i++) {
+                double x = std::trunc(a[i]), y = std::trunc(b[i]);
+                d[i] = y != 0 ? x - std::trunc(x / y) * y : 0;
+            }
+            break;
+        case Op::ModK: {
+            // x − trunc(x / B)·B with the quotient from a reciprocal: off by at most one, then corrected. Exact
+            // while |x| < 2^52 (q·B and x − q·B are exact); larger values take the division.
+            const double B = in.k, inv = 1.0 / B;
+            if (!(B > 0)) {
+                for (int i = 0; i < n; i++) { double x = std::trunc(a[i]); d[i] = x - std::trunc(x / B) * B; }
+                break;
+            }
+            // Branch-free so it vectorises; lanes beyond 2^52 are redone exactly afterwards.
+            int big = 0;
+            for (int i = 0; i < n; i++) {
+                double x = std::trunc(a[i]);
+                double q = std::trunc(x * inv);
+                double r = x - q * B;
+                // Bitwise masks, no short-circuit: keeps the loop if-converted and vectorised.
+                const bool pos = x >= 0, neg = !pos;
+                r = (pos & (r < 0)) ? r + B : r;
+                r = (pos & (r >= B)) ? r - B : r;
+                r = (neg & (r > 0)) ? r - B : r;
+                r = (neg & (r <= -B)) ? r + B : r;
+                big |= int(!(std::fabs(x) < 4503599627370496.0));
+                d[i] = r;
+            }
+            if (big)
+                for (int i = 0; i < n; i++) {
+                    double x = std::trunc(a[i]);
+                    if (!(std::fabs(x) < 4503599627370496.0)) d[i] = x - std::trunc(x / B) * B;
+                }
+            break;
+        }
+        case Op::MulAddK: {
+            const double kb = in.kb;
+            for (int i = 0; i < n; i++) {
+                const double p = a[i] * b[i];  // rounded product: fp-contract is off (no FMA)
+                d[i] = p + kb;
+            }
+            break;
+        }
+        case Op::AddModK: {
+            const double B = in.k, inv = 1.0 / B, kb = in.kb;
+            const bool imm = in.bimm;
+            int big = 0;
+            for (int i = 0; i < n; i++) {
+                double x = std::trunc(a[i] + (imm ? kb : b[i]));
+                double q = std::trunc(x * inv);
+                double r = x - q * B;
+                // Bitwise masks, no short-circuit: keeps the loop if-converted and vectorised.
+                const bool pos = x >= 0, neg = !pos;
+                r = (pos & (r < 0)) ? r + B : r;
+                r = (pos & (r >= B)) ? r - B : r;
+                r = (neg & (r > 0)) ? r - B : r;
+                r = (neg & (r <= -B)) ? r + B : r;
+                big |= int(!(std::fabs(x) < 4503599627370496.0));
+                d[i] = r;
+            }
+            if (big)
+                for (int i = 0; i < n; i++) {
+                    double x = std::trunc(a[i] + (imm ? kb : b[i]));
+                    if (!(std::fabs(x) < 4503599627370496.0)) d[i] = x - std::trunc(x / B) * B;
+                }
+            break;
+        }
+        case Op::Idiv:
+            for (int i = 0; i < n; i++) {
+                double x = std::trunc(a[i]), y = std::trunc(b[i]);
+                d[i] = y != 0 ? std::trunc(x / y) : 0;
+            }
+            break;
+        default:
+            for (int i = 0; i < n; i++) d[i] = eval1(in.op, a[i], b[i], c[i]);
+            break;
+        }
+    }
+}
+
+// Strip-mined: the whole instruction list runs over blocks of lanes whose register rows stay in L1 (a full
+// 4072-lane row is 32 KB; nine of them streamed through L2 per instruction).
+std::atomic<u64> g_opcyc[64], g_oplanes[64];
+void report_opcyc() {
+    for (int i = 0; i < 64; i++)
+        if (g_oplanes[i]) fprintf(stderr, "type4 op %2d: %6.2f cycles/lane over %llu lanes\n", i, double(g_opcyc[i]) / double(g_oplanes[i]), (unsigned long long)g_oplanes[i].load());
+}
+void exec(const std::vector<Instr> &code, double *R, int n, i32 *RI = nullptr) {
+    static const int B = getenv("PARROCHA_T4BLOCK") ? std::max(8, atoi(getenv("PARROCHA_T4BLOCK"))) : 256;
+    static const bool opcyc = [] { bool on = getenv("PARROCHA_T4OPS") != nullptr; if (on) atexit(report_opcyc); return on; }();
+    if (opcyc) {  // per instruction timing (unblocked)
+        for (const Instr &in : code) {
+            u64 t = cycles();
+            exec_blk(std::vector<Instr>{in}, R, 0, n, RI);
+            g_opcyc[int(in.op) & 63] += cycles() - t;
+            g_oplanes[int(in.op) & 63] += u64(n);
+        }
+        return;
+    }
+    for (int off = 0; off < n; off += B) exec_blk(code, R, off, std::min(B, n - off), RI);
+}
+
+}  // namespace
+
+static std::atomic<u64> g_lanes{0}, g_cycles{0}, g_units{0}, g_batches{0}, g_lane_units{0};
+static std::atomic<u64> g_li_pre{0}, g_li_then{0}, g_li_else{0}, g_li_straight{0}, g_gathers{0};
+static void report_stats() {
+    fprintf(stderr, "type4 lane-instrs: pre %llu, then %llu, else %llu, straight %llu; gathers %llu\n", (unsigned long long)g_li_pre.load(),
+            (unsigned long long)g_li_then.load(), (unsigned long long)g_li_else.load(), (unsigned long long)g_li_straight.load(), (unsigned long long)g_gathers.load());
+    fprintf(stderr, "type4 eval: %llu batches, %llu lanes, %llu cycles found, %llu units executed (%.0f per batch)\n",
+            (unsigned long long)g_batches.load(), (unsigned long long)g_lanes.load(), (unsigned long long)g_cycles.load(),
+            (unsigned long long)g_units.load(), double(g_units.load()) / double(std::max<u64>(1, g_batches.load())));
+    fprintf(stderr, "type4 eval: %llu lane-units (%.0f per lane)\n", (unsigned long long)g_lane_units.load(),
+            double(g_lane_units.load()) / double(std::max<u64>(1, g_lanes.load())));
+}
+
+void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
+    // `n` is the number of active lanes: frozen lanes are compacted to the end of the batch (see compact()), and
+    // `perm` maps batch positions back to input lanes.
+    int n = n_total;
+    static bool reg = [] { if (getenv("PARROCHA_TRAZA")) atexit(report_stats); return true; }();
+    (void)reg;
+    static const bool stats_on = getenv("PARROCHA_TRAZA") != nullptr;
+    u64 units_exec = 0, lane_units = 0;
+    s.cycles_found = 0;
+    const Impl &I = *impl;
+    constexpr int L = LANES;
+    double *cur = s.stack[0].data(), *nxt = s.stack[1].data();
+    for (int k = 0; k < nin; k++) {
+        double lo = domain[2 * k], hi = domain[2 * k + 1];
+        for (int i = 0; i < n; i++) cur[size_t(k) * L + i] = std::clamp(in[size_t(k) * L + i], lo, hi);
+    }
+    double *R = s.regs.data();
+    // State versioning: the stack only changes when some lane takes a branch (or a straight unit runs). A
+    // program whose condition was false in every lane at the current version would be false again, and is
+    // identity on false: skip it in O(1). Exact, since a unit is a pure function of the stack.
+    u64 version = 1;
+    s.false_at.assign(I.programs.size(), 0);
+    s.tort.resize(size_t(I.max_depth + 1) * L);
+    s.power.assign(L, 1);
+    s.lam.assign(L, 0);
+    s.left.assign(L, -1);  // absolute position at which a lane freezes (-1: no cycle yet)
+    s.mult.assign(L, 0);
+    s.frozen.assign(L, 0);
+    s.perm.resize(L);
+    for (int i = 0; i < L; i++) s.perm[size_t(i)] = u32(i);
+    const size_t SD = size_t(I.max_depth) + 1;  // stack slots to move when compacting
+    static const bool no_brent = getenv("PARROCHA_NOBRENT") != nullptr;
+    // Super-run: a stretch where the program sequence is periodic with period q (q ≤ 4), all programs Brent-
+    // eligible with the same depth. States are compared at period boundaries.
+    size_t run_start = 0, run_end = 0, q = 1;
+    bool brent = false;
+    u64 counters = 0;
+    bool any_frozen = false;
+    size_t pos = 0;
+    auto start_run = [&](size_t p) {
+        run_start = p;
+        brent = false;
+        if (any_frozen) std::fill(s.frozen.begin(), s.frozen.end(), 0);
+        any_frozen = false;
+        n = n_total;  // compacted lanes rejoin: their values sit in both stack buffers
+        size_t N = I.seq.size();
+        size_t best_q = 0;
+        for (size_t qq = 1; qq <= 4 && !best_q; qq++) {
+            if (p + qq + 64 > N) break;
+            bool ok = true;
+            for (size_t k = 0; k < 64 && ok; k++) ok = I.seq[p + k] == I.seq[p + k + qq];
+            if (ok) best_q = qq;
+        }
+        if (no_brent || !best_q) { run_end = I.run_end[p]; return; }
+        size_t e = p + best_q;
+        while (e < N && I.seq[e] == I.seq[e - best_q]) e++;
+        e = p + (e - p) / best_q * best_q;  // whole periods only
+        u64 cnt = ~u64(0), any_cnt = 0;
+        u16 din = I.programs[I.seq[p]].din;
+        bool ok = true;
+        for (size_t k = 0; k < best_q; k++) {
+            const Program &pk = I.programs[I.seq[p + k]];
+            if (!pk.brent || pk.din != din) ok = false;
+            cnt &= pk.counters | pk.passive;
+            any_cnt |= pk.counters;
+        }
+        q = best_q;
+        run_end = e;
+        if (!ok || e - p < 64 * q) return;
+        brent = true;
+        counters = cnt & any_cnt;
+        std::memcpy(s.tort.data(), cur, sizeof(double) * size_t(din) * L);
+        std::fill(s.power.begin(), s.power.end(), 1);
+        std::fill(s.lam.begin(), s.lam.end(), 0);
+        std::fill(s.left.begin(), s.left.end(), -1);
+    };
+    // Earliest pending freeze position: freeze_due() is O(1) until then.
+    i64 next_freeze = std::numeric_limits<i64>::max();
+    auto freeze_due = [&]() {  // lanes whose freeze position has been reached (skipped units were no-ops)
+        if (i64(pos) < next_freeze) return;
+        next_freeze = std::numeric_limits<i64>::max();
+        for (int i = 0; i < n; i++) {
+            if (s.frozen[size_t(i)] || s.left[size_t(i)] < 0) continue;
+            if (size_t(s.left[size_t(i)]) > pos) { next_freeze = std::min(next_freeze, s.left[size_t(i)]); continue; }
+            const size_t D = I.programs[I.seq[run_start]].din;
+            for (size_t k = 0; k < D; k++)
+                if (counters >> k & 1) cur[k * L + size_t(i)] += s.mult[size_t(i)] * s.tort[k * L + size_t(i)];
+            s.frozen[size_t(i)] = 1;
+            any_frozen = true;
+        }
+    };
+    // Moves frozen lanes behind the active ones; their (final) stack is mirrored into both buffers.
+    auto compact = [&]() {
+        int nf = 0;
+        for (int i = 0; i < n; i++) nf += s.frozen[size_t(i)];
+        if (nf < 16 || nf * 4 < n) return;
+        std::vector<int> order;
+        order.reserve(size_t(n));
+        for (int i = 0; i < n; i++) if (!s.frozen[size_t(i)]) order.push_back(i);
+        int na = int(order.size());
+        for (int i = 0; i < n; i++) if (s.frozen[size_t(i)]) order.push_back(i);
+        double tmp[Type4::LANES];
+        auto perm_d = [&](double *a) {
+            for (int i = 0; i < n; i++) tmp[i] = a[order[size_t(i)]];
+            std::memcpy(a, tmp, sizeof(double) * size_t(n));
+        };
+        for (size_t k = 0; k < SD; k++) {
+            perm_d(cur + k * L);
+            perm_d(s.tort.data() + k * L);
+            std::memcpy(nxt + k * L + na, cur + k * L + na, sizeof(double) * size_t(n - na));
+        }
+        auto perm_v = [&](auto &v) {
+            auto c = v;
+            for (int i = 0; i < n; i++) v[size_t(i)] = c[size_t(order[size_t(i)])];
+        };
+        perm_v(s.power);
+        perm_v(s.lam);
+        perm_v(s.left);
+        perm_v(s.mult);
+        perm_v(s.frozen);
+        perm_v(s.perm);
+        n = na;
+    };
+    while (pos < I.seq.size()) {
+        if (pos >= run_end) {
+            if (brent) freeze_due();  // pending freezes: their state held over the skipped no-op units
+            start_run(pos);
+        } else if (brent) {
+            freeze_due();
+        }
+        u32 pid = I.seq[pos];
+        const Program &pr = I.programs[pid];
+        if (pr.has_if && pr.identity_on_false && s.false_at[pid] == version) {
+            pos = (brent && q > 1) ? pos + 1 : I.run_end[pos];
+            continue;
+        }
+        // Only the active lanes: after compaction n can be far below L.
+        if (n == L) std::memcpy(R, cur, sizeof(double) * size_t(pr.din) * L);
+        else
+            for (size_t k = 0; k < size_t(pr.din); k++) std::memcpy(R + k * L, cur + k * L, sizeof(double) * size_t(n));
+        if (!pr.has_if) {
+            if (stats_on) g_li_straight += u64(n) * pr.then_.size();
+            exec(pr.then_, R, n, s.iregs.empty() ? nullptr : s.iregs.data());
+            for (size_t o = 0; o < pr.out_then.size(); o++)
+                std::memcpy(nxt + o * L, R + size_t(pr.out_then[o]) * L, sizeof(double) * size_t(n));
+            std::swap(cur, nxt);
+            version++;
+            pos++;
+            continue;
+        }
+        exec(pr.pre, R, n);
+        if (stats_on) g_li_pre += u64(n) * pr.pre.size();
+        double *c = R + size_t(pr.cond) * L;
+        if (any_frozen)
+            for (int i = 0; i < n; i++) if (s.frozen[size_t(i)]) c[i] = 0;
+        int ntrue = 0;
+        for (int i = 0; i < n; i++) ntrue += c[i] != 0;
+        if (ntrue == 0 && pr.identity_on_false) {
+            if (!any_frozen) s.false_at[pid] = version;  // forced-false (frozen) lanes do not hold beyond this run
+            // Skip the run of identical units; inside a periodic super-run, skip only this unit (the next program
+            // differs, or the same reasoning applies to it via false_at).
+            pos = (brent && q > 1) ? pos + 1 : I.run_end[pos];
+            continue;
+        }
+        static const bool no_gather = getenv("PARROCHA_NOGATHER") != nullptr;
+        if (ntrue && !no_gather && ntrue * 8 <= n) {
+            // Sparse branch: run `then` on the true lanes only (gathered into their own register file; every
+            // lane computes the same values as before), `else` on all lanes, then scatter.
+            u32 *ix = s.idx.data();
+            int k = 0;
+            for (int i = 0; i < n; i++) if (c[i] != 0) ix[k++] = u32(i);
+            double *R2 = s.regs2.data();
+            for (size_t r = 0; r < I.max_regs; r++) {
+                const double *src = R + r * L;
+                double *dst = R2 + r * L;
+                for (int j = 0; j < k; j++) dst[j] = src[ix[j]];
+            }
+            exec(pr.then_, R2, k);
+            exec(pr.else_, R, n);
+            if (stats_on) { g_li_then += u64(k) * pr.then_.size(); g_li_else += u64(n) * pr.else_.size(); g_gathers++; }
+            for (size_t o = 0; o < pr.out_then.size(); o++) {
+                const double *t = R2 + size_t(pr.out_then[o]) * L, *e = R + size_t(pr.out_else[o]) * L;
+                double *d = nxt + o * L;
+                std::memcpy(d, e, sizeof(double) * size_t(n));
+                for (int j = 0; j < k; j++) d[ix[j]] = t[j];
+            }
+        } else {
+            if (ntrue) exec(pr.then_, R, n);
+            if (ntrue < n) exec(pr.else_, R, n);
+            if (stats_on) { g_li_then += ntrue ? u64(n) * pr.then_.size() : 0; g_li_else += ntrue < n ? u64(n) * pr.else_.size() : 0; }
+            for (size_t o = 0; o < pr.out_then.size(); o++) {
+                const double *t = R + size_t(pr.out_then[o]) * L, *e = R + size_t(pr.out_else[o]) * L;
+                double *d = nxt + o * L;
+                for (int i = 0; i < n; i++) d[i] = c[i] != 0 ? t[i] : e[i];
+            }
+        }
+        std::swap(cur, nxt);
+        version++;
+        pos++;
+        units_exec++;
+        lane_units += u64(n);
+        if (!brent || pos >= run_end || (pos - run_start) % q != 0) continue;
+        // Brent per lane on the non-counter slots, sampled at period boundaries, bit for bit.
+        const size_t D = pr.din;
+        for (int i = 0; i < n; i++) {
+            if (s.frozen[size_t(i)] || s.left[size_t(i)] >= 0) continue;
+            bool eq = true;
+            for (size_t k = 0; k < D && eq; k++) {
+                if (counters >> k & 1) continue;
+                u64 a, b;
+                std::memcpy(&a, &cur[k * L + size_t(i)], 8);
+                std::memcpy(&b, &s.tort[k * L + size_t(i)], 8);
+                eq = a == b;
+            }
+            u32 &lam = s.lam[size_t(i)], &pw = s.power[size_t(i)];
+            lam++;
+            if (eq) {
+                // Period lam (in periods of q units). With Rp periods left, after r = Rp mod lam more periods the
+                // state equals the run's final state; counters gain m·delta (delta: change over one cycle).
+                u64 Rp = (run_end - pos) / q;
+                u64 r = Rp % lam, m = Rp / lam;
+                for (size_t k = 0; k < D; k++)
+                    if (counters >> k & 1) s.tort[k * L + size_t(i)] = cur[k * L + size_t(i)] - s.tort[k * L + size_t(i)];
+                s.mult[size_t(i)] = double(m);
+                s.cycles_found++;
+                s.left[size_t(i)] = i64(pos + r * q);
+                next_freeze = std::min(next_freeze, s.left[size_t(i)]);
+            } else if (lam == pw) {
+                for (size_t k = 0; k < D; k++) s.tort[k * L + size_t(i)] = cur[k * L + size_t(i)];
+                pw *= 2;
+                lam = 0;
+            }
+        }
+        freeze_due();
+        compact();
+    }
+    g_batches++;
+    g_lanes += u64(n_total);
+    g_cycles += s.cycles_found;
+    g_units += units_exec;
+    g_lane_units += lane_units;
+    for (int k = 0; k < nout; k++) {
+        double lo = range[2 * k], hi = range[2 * k + 1];
+        for (int i = 0; i < n_total; i++) {
+            double v = cur[size_t(k) * L + i];
+            out[size_t(k) * L + s.perm[size_t(i)]] = std::isfinite(v) ? std::clamp(v, lo, hi) : lo;
+        }
+    }
+}
+
+}  // namespace parrocha

@@ -1,0 +1,102 @@
+// Exact-area coverage rasteriser producing sparse span masks, and an RGB float canvas.
+//
+// Cost model: rasterising is O(perimeter) (cells sorted per row, then swept into spans), clip intersection is
+// O(spans), and painting an opaque span over the previous opaque span of the same row is O(changed pixels)
+// thanks to one deferred solid run per row. Nested clips + full-page fills (thousands of layers) stay cheap.
+#pragma once
+#include <functional>
+#include <memory>
+
+#include "geom.hpp"
+
+namespace parrocha {
+
+enum class Rule : u8 { NonZero, EvenOdd, Dust };  // Dust: internal LOD, see raster.cpp
+
+struct Span {
+    i32 x0, x1;  // [x0, x1)
+    float a;     // coverage in (0, 1]
+};
+
+// Coverage over rows [y0, y0 + h); row r has spans[row[r] .. row[r+1]) sorted and disjoint.
+struct SpanMask {
+    int y0 = 0, h = 0;
+    std::vector<u32> row;  // h + 1 entries when h > 0
+    std::vector<Span> spans;
+    bool empty() const { return spans.empty(); }
+    std::span<const Span> at_row(int y) const {
+        int r = y - y0;
+        if (r < 0 || r >= h) return {};
+        return {spans.data() + row[size_t(r)], row[size_t(r) + 1] - row[size_t(r)]};
+    }
+};
+
+// Coverage values at or above this are treated as full (error < 1/20000 of a level).
+constexpr float SOLID = 0.99995f;
+
+SpanMask rasterize(const Polys &p, Rule rule, int W, int H);
+SpanMask intersect(const SpanMask &a, const SpanMask &b);
+
+struct Canvas {
+    int w = 0, h = 0;
+    // Allocator that leaves elements uninitialised (pages are only touched when written).
+    template <class T>
+    struct NoInit : std::allocator<T> {
+        template <class U> struct rebind { using other = NoInit<U>; };
+        NoInit() = default;
+        template <class U> NoInit(const NoInit<U> &) {}
+        template <class U> void construct(U *p) { ::new (static_cast<void *>(p)) U; }
+        template <class U, class... A> void construct(U *p, A &&...a) { ::new (static_cast<void *>(p)) U(std::forward<A>(a)...); }
+    };
+    // Device RGB 0..1, row-major (premultiplied when `alpha` is used). Opaque canvases start as one deferred
+    // white run per row: memory under a deferred run is not valid until materialised.
+    std::vector<float, NoInit<float>> rgb;
+    std::vector<float> alpha;  // only for transparent canvases (pattern tiles); empty for pages
+
+    Canvas(int w_, int h_, bool transparent = false);
+    // Fills premultiplied RGBA for pixels [x0, x1) of row y (4 floats per pixel).
+    using Shader = std::function<void(int y, int x0, int x1, float *rgba)>;
+    // Blend mode for paint_shader (ISO 32000 §11.3.5): 0 Normal, 1 Multiply, 2 Screen, 3 Overlay, 4 Darken,
+    // 5 Lighten, 6 ColorDodge, 7 ColorBurn, 8 HardLight, 9 SoftLight, 10 Difference, 11 Exclusion, 12 Hue,
+    // 13 Saturation, 14 Color, 15 Luminosity. Against the (opaque) canvas backdrop.
+    int blend = 0;
+    float img_alpha = 1;  // constant opacity applied by paint_image (fill alpha /ca)
+    void paint_shader(const SpanMask &m, const Shader &sh, float alpha, const SpanMask *clip);
+    // dst = dst·(1 − α·cov·clip) + color·α·cov·clip.
+    void paint(const SpanMask &m, const float color[3], float alpha, const SpanMask *clip);
+    void to_rgb8(std::vector<u8> &out);
+    void flush();
+    // Per-pixel colours for the window [x0, x0+w) × [y0, y0+h); pixels with valid == 0 are left untouched.
+    void paint_image(int x0, int y0, int w, int h, const float *rgb, const u8 *valid, const SpanMask *clip);
+    // A few spans of one row, coverage already including any clip.
+    void paint_spans(int y, std::span<const Span> spans, const float color[3], float alpha) {
+        if (!q_.empty()) drain();
+        paint_row(y, spans, color, alpha);
+    }
+    // Same result as paint(rasterize(p, rule, w, h), color, alpha, clip), but may be deferred: queued fills are
+    // rasterised in parallel and painted in order before any other change to (or read of) the canvas.
+    void fill(const Polys &p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip);
+    void drain();
+
+private:
+    struct QFill {
+        Polys p;
+        Rule rule;
+        float c[3];
+        float a;
+        std::shared_ptr<SpanMask> clip;
+    };
+    std::vector<QFill> q_;
+    size_t q_pts_ = 0;
+    struct Deferred {
+        i32 x0 = 0, x1 = 0;  // empty when x1 <= x0
+        float c[3] = {0, 0, 0};
+    };
+    std::vector<Deferred> def_;
+    void paint_row(int y, std::span<const Span> spans, const float color[3], float alpha);
+    void materialize(int y, i32 a, i32 b);  // writes the deferred colour on [a, b) ∩ deferred
+    void shade_row(int y, std::span<const Span> spans, const Shader &sh, float alpha);
+    std::vector<float> sbuf_;
+};
+
+}  // namespace parrocha

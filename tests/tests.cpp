@@ -1,0 +1,132 @@
+// Unit tests (no framework). Exit code = number of failures.
+#include <cmath>
+#include <cstdio>
+
+#include "../src/filter/inflate.hpp"
+#include "../src/syntax/lexer.hpp"
+#include "../src/content/tokpipe.hpp"
+#include <random>
+#include <string>
+
+using namespace parrocha;
+
+static int failures = 0;
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+            failures++;                                                   \
+        }                                                                 \
+    } while (0)
+
+static Bytes B(const char *s) { return {reinterpret_cast<const u8 *>(s), strlen(s)}; }
+
+static std::vector<u8> hex(const char *h) {
+    std::vector<u8> v;
+    for (size_t i = 0; h[i] && h[i + 1]; i += 2) {
+        auto d = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        v.push_back(u8(d(h[i]) * 16 + d(h[i + 1])));
+    }
+    return v;
+}
+
+static void numbers() {
+    bool is_int;
+    i64 iv;
+    double rv;
+    CHECK(parse_number(B("+.850"), &is_int, &iv, &rv) && !is_int && rv == 0.85);
+    CHECK(parse_number(B("-.0"), &is_int, &iv, &rv) && !is_int && rv == 0.0 && std::signbit(rv));
+    CHECK(parse_number(B("4."), &is_int, &iv, &rv) && !is_int && rv == 4.0);
+    CHECK(parse_number(B("00012"), &is_int, &iv, &rv) && is_int && iv == 12);
+    CHECK(parse_number(B("-17"), &is_int, &iv, &rv) && is_int && iv == -17);
+    CHECK(parse_number(B("0.1"), &is_int, &iv, &rv) && rv == 0.1);
+    CHECK(parse_number(B("123.456"), &is_int, &iv, &rv) && rv == 123.456);
+    CHECK(parse_number(B("18446744073709551615"), &is_int, &iv, &rv) && !is_int && rv == 18446744073709551615.0);
+    CHECK(!parse_number(B("+"), &is_int, &iv, &rv));
+    CHECK(!parse_number(B("."), &is_int, &iv, &rv));
+    CHECK(!parse_number(B("1.2.3"), &is_int, &iv, &rv));
+    CHECK(!parse_number(B("1e5"), &is_int, &iv, &rv));  // not PDF syntax
+}
+
+static void lexer() {
+    Store st;
+    const char *src = "<< /Type /Page /Kids [1 0 R 2 0 R] /N#20x (a\\(b\\)c) /H <414> /R 3.5 >>";
+    Lexer lx(B(src));
+    Parser ps(st, lx);
+    auto o = ps.object();
+    CHECK(o && o->is(Kind::Dict));
+    if (!o) return;
+    Obj kids = st.get(*o, n_Kids);
+    CHECK(kids.is(Kind::Array) && kids.a == 2 && st.array(kids)[1].is(Kind::Ref) && st.array(kids)[1].i == 2);
+    Obj sp = st.get(*o, st.intern("N x"));
+    CHECK(sp.is(Kind::String) && st.str(sp) == "a(b)c");
+    Obj r = st.get(*o, st.intern("R"));
+    CHECK(r.is(Kind::Real) && r.r == 3.5);
+    // Deep nesting is refused, not a stack overflow.
+    std::string deep(100000, '[');
+    Lexer l2(B(deep.c_str()));
+    Parser p2(st, l2);
+    CHECK(!p2.object());
+}
+
+static void inflate_tests() {
+    auto a = hex("78dacb48cdc9c957c8402701680308b1");
+    auto r = inflate(Bytes{a.data(), a.size()}, 1 << 20);
+    CHECK(r.complete && std::string(r.out.begin(), r.out.end()) == "hello hello hello hello");
+    auto c = inflate(Bytes{a.data(), a.size()}, 5);  // cap
+    CHECK(c.capped && c.out.size() <= 5);
+    std::vector<u8> junk(1000, 0xff);
+    auto j = inflate(Bytes{junk.data(), junk.size()}, 1 << 20);  // must terminate, no crash
+    CHECK(!j.complete || j.out.size() < (1 << 20));
+}
+
+// TokenPipe must give exactly the sequential token stream, whatever crosses its chunk cuts.
+static void token_pipe() {
+    std::mt19937 rng(12345);
+    const char *pieces[] = {"1 0 0 1 10.5 -3 cm\n", "/F1 12 Tf\n", "(a long\nstring (with) parens\n and more) Tj\n",
+                            "% a comment\n", "<48656c6c6f> Tj\n", "[(x) -20 (y)] TJ\n", "0.25 g 1 2 3 4 re f\n",
+                            "<< /K 1 >> BDC EMC\n", "q Q ", "12345678901234567890 ", "\n\n\n"};
+    for (int round = 0; round < 40; round++) {
+        std::string c;
+        int n = 50 + int(rng() % 400);
+        for (int i = 0; i < n; i++) c += pieces[rng() % (sizeof(pieces) / sizeof(*pieces))];
+        Bytes b{reinterpret_cast<const u8 *>(c.data()), c.size()};
+        std::vector<std::pair<int, std::string>> seq, got;
+        Lexer lx(b);
+        for (Token t; (t = lx.next()).t != Tok::End;) seq.push_back({int(t.t), std::string(t.text.sv())});
+        size_t chunk = 16 + rng() % 200;
+        unsigned th = 1 + rng() % 4;
+        // Half the rounds reveal the bytes gradually (as the streaming inflater does).
+        bool gradual = round % 2;
+        std::atomic<u64> shown{gradual ? 0 : c.size()};
+        std::thread feeder;
+        if (gradual)
+            feeder = std::thread([&] {
+                for (u64 v = 0; v < c.size(); v += 37) { shown = v; std::this_thread::yield(); }
+                shown = c.size();
+            });
+        TokenPipe::Avail av = [&](u64 upto) -> u64 {
+            for (;;) {
+                u64 v = shown.load();
+                if (v >= upto || v == c.size()) return v;
+                std::this_thread::yield();
+            }
+        };
+        {
+            TokenPipe tp(b, av, th, chunk);
+            for (Token t; (t = tp.next()).t != Tok::End;) got.push_back({int(t.t), std::string(t.text.sv())});
+        }
+        if (feeder.joinable()) feeder.join();
+        CHECK(got == seq);
+        if (got != seq) { printf("  round %d chunk %zu threads %u: %zu vs %zu tokens\n", round, chunk, th, got.size(), seq.size()); break; }
+    }
+}
+
+int main() {
+    token_pipe();
+    numbers();
+    lexer();
+    inflate_tests();
+    printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
+    return failures;
+}

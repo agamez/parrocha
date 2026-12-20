@@ -1,0 +1,45 @@
+// Type 1 fonts (PFA/PFB): eexec decryption, charstring interpreter → glyph outlines in font units (1/1000 em).
+// Used for embedded /FontFile and for the standard 14 fonts, substituted by the URW base-35 clones when present.
+#pragma once
+#include <memory>
+#include <string>
+#include <unordered_map>
+
+#include "../base/base.hpp"
+
+namespace parrocha {
+
+struct GlyphPath {
+    // Verbs: 0 move (1 pt), 1 line (1 pt), 2 cubic (3 pts), 3 close.
+    std::vector<u8> verbs;
+    std::vector<float> pts;  // x, y pairs in glyph space
+    double width = 0;        // advance from hsbw/sbw
+};
+
+class Type1Font {
+public:
+    static Result<std::unique_ptr<Type1Font>> load(Bytes file);
+    // Outline of a glyph by name; nullptr when missing. Cached.
+    const GlyphPath *glyph(const std::string &name);
+    std::string builtin_name(int code) const;  // from the font's /Encoding (StandardEncoding when "standard")
+    double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};
+
+private:
+    std::vector<std::vector<u8>> subrs_;
+    std::unordered_map<std::string, std::vector<u8>> charstrings_;
+    std::unordered_map<std::string, std::unique_ptr<GlyphPath>> cache_;
+    std::string encoding_[256];
+    bool standard_encoding_ = true;
+    int len_iv_ = 4;
+    bool run(const std::vector<u8> &cs, GlyphPath &out, int depth, struct T1State &st);
+};
+
+// Standard 14 → URW base-35 file stem (e.g. Helvetica-Bold → NimbusSans-Bold); empty when unknown.
+std::string standard14_file(std::string_view base_font);
+// Glyph names of the simple-font base encodings.
+const char *win_ansi_name(int code);
+const char *standard_name(int code);
+// AFM metrics: glyph name → width (1/1000 em).
+std::unordered_map<std::string, double> load_afm(const std::string &path);
+
+}  // namespace parrocha

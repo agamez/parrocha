@@ -1,0 +1,116 @@
+# parrocha
+
+A PDF rendering engine written from scratch in C++23, built for speed first and fidelity second, with no
+dependencies beyond the C++ standard library and POSIX. About 13,500 lines.
+
+It was written to compete in [pdf-arena](https://github.com/devruso-php-caca/pdf-arena), a benchmark of PDF
+engines on adversarial documents (huge page trees, gigapixel images, recursive tiling patterns, PostScript
+functions with hundreds of thousands of operators, decompression bombs) scored on speed, interactivity,
+fidelity, stability and conformance.
+
+## Building
+
+Requirements: CMake ≥ 3.25 and a C++23 compiler (clang ≥ 17 or GCC ≥ 13; Apple clang from Xcode 15 or later).
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+build/parrocha_tests        # unit tests
+```
+
+### Tuned per architecture
+
+| Target | Code generation |
+| --- | --- |
+| x86-64 | `-march=x86-64-v3` (AVX2, FMA, BMI2; Haswell 2013 or later, any Zen) plus hand-written AVX2 kernels for type 4 functions |
+| ARM64 (Apple Silicon) | `-mcpu=apple-m1` (runs on every M-series chip); NEON kernels come from clang's auto-vectorizer, the scalar kernels being written branch-free for it |
+| ARM64 (Linux) | baseline ARMv8 + NEON |
+
+Options:
+
+- `-DPARROCHA_NATIVE=ON`: tune for the build machine (`-march=native` / `-mcpu=native`).
+- `-DPARROCHA_PORTABLE=ON`: baseline ISA only (on x86-64, compiles the same code paths an ARM64 build uses).
+- `-DPARROCHA_FETCH_FONTS=ON`: download the URW base-35 fonts (see below) and use them by default.
+- `-DPARROCHA_FONT_DIR=/path`: use an existing copy of those fonts.
+- `-DPARROCHA_SANITIZE=ON`: AddressSanitizer + UBSan build.
+
+Arithmetic gives the same results on every target: no floating-point contraction, and the SIMD kernels do the
+scalar operations in the same order. Only libm calls (`pow`, `exp`, `atan2`...) may differ in the last bit
+between C libraries.
+
+On macOS the rendering threads ask for the user-interactive QoS class, and work is split across the performance
+cores only (`hw.perflevel0.logicalcpu`), so an even split never waits on an efficiency core.
+
+`cmake/aarch64-linux-clang.cmake` cross-compiles for ARM64 Linux, to check ARM builds from an x86-64 machine
+(run the result under `qemu-aarch64`).
+
+### Fonts
+
+PDFs that use the 14 standard fonts without embedding them are drawn with the URW base-35 clones (Type 1 +
+AFM). They are looked up in `$PARROCHA_FONTS`, then the directory fixed at build time, then
+`/usr/share/fonts/type1/urw-base35` (Debian/Ubuntu package `fonts-urw-base35`) and other usual places.
+
+## Usage
+
+The `parrocha` executable speaks pdf-arena's adapter protocol:
+
+```sh
+parrocha FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]
+```
+
+It opens the file, renders each page so that its longer side is `SIDE_PX` pixels, writes `PREFIX_pN.ppm`,
+and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso":"pagina","n":1,"s":0.012,...}`).
+
+`PARROCHA_TRAZA=1` prints a trace of what the engine did and where the time went.
+
+## How it works
+
+- **Document**: the file is memory-mapped. Cross-reference tables and streams are read lazily into page-backed
+  tables (untouched entries cost no memory); big xref streams are inflated and parsed in parallel; object
+  streams are found with a byte map over the xref and decoded on demand; the page tree is walked through a
+  compact index, so page 1,000,000 of a 2-million-page file opens in a fraction of a second.
+- **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
+  split at block boundaries, release of consumed pages), CCITT G3/G4, baseline JPEG, LZW, ASCII85/hex, run-length,
+  PNG/TIFF predictors. Not yet: JBIG2, JPEG 2000, progressive JPEG.
+- **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order) feeds the interpreter, which
+  records paths, text, images and shadings into bands painted by a separate thread while parsing continues.
+- **Rasteriser**: anti-aliased scan conversion into span masks, non-zero and even-odd, with clip intersection
+  on spans; 8-bit RGBA compositing with all PDF blend modes (including over transparent backdrops, per
+  ISO 32000 §11.3.6), soft masks and transparency groups rendered as textures.
+- **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
+  and CID-keyed composite fonts.
+- **Functions and shadings**: PostScript (type 4) functions are compiled to a register program, with range
+  analysis that moves integer-valued code to 32-bit integer lanes and SIMD kernels for the hot operators;
+  shadings of types 1–7.
+- **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
+  level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
+  Forms and patterns too small to see are drawn once per size and reused.
+
+## Level of detail
+
+Where detail is far below a pixel, parrocha draws its expected coverage instead of every piece. Each rule fires
+on device-space size alone (never on recognising a file) and can be turned off for comparison:
+
+| Below | Drawn as | Off with |
+| --- | --- | --- |
+| Tiling-pattern cell < 1/0.6 px (the threshold of pdf-arena's reference renderer) | the cell's exact mean colour | `PARROCHA_NOPATSAMP=1` (old tile path) |
+| Form < 4 px | its average colour over its BBox, rendered once per form at 16 px | — |
+| Form ≤ 64 px | a texture rendered once per power-of-two size and resampled | `PARROCHA_NOFORMTEX=1` |
+| Glyph < ½ px | its ink area, as a box of side em/2 around its ink centroid | `PARROCHA_NODUST=1` |
+| Stroke < ¼ px wide | its ink area along the pixels each segment crosses (joins and caps dropped; dashes as alpha) | `PARROCHA_NOHAIR=1` |
+| Stroke < ½ px wide | joins dropped, caps as square extensions | — |
+| Path of ≥ 10,000 edges enclosing ≤ 1 px² each | per pixel, the expected union 1 − e^(−S) of randomly placed pieces of total area S | — |
+| Shape inside a 2×2 px box | per pixel, the summed area of its pieces, capped at 1 | — |
+
+## Acknowledgements
+
+Ideas taken from other engines in pdf-arena, credited where they are used in the source: Galgo (interleaved
+inflate chains, form textures, stroke joins), Centollo and Anacleto (committing nested content as it leaves
+scope), and the cell-size threshold of pdf-arena's reference renderer shared by kret, BoquitaPDF, Quijote and
+PDFinitivo. The inflate tables fold extra bits in the style of libdeflate. The sine/cosine kernels use the
+polynomial coefficients of fdlibm (Sun Microsystems). The CFF standard strings come from Adobe Technical Note
+#5176.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

@@ -1,0 +1,726 @@
+#include "raster.hpp"
+#include "../base/pool.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+namespace parrocha {
+namespace {
+
+struct Cell {
+    i32 x;
+    float d;
+};
+
+// Signed-area accumulation (font-rs style), but sparse: every "row[x] += d" becomes a cell of its row.
+// A running sum of a row's cells sorted by x gives each pixel's winding-weighted coverage.
+struct Acc {
+    int y0, h;
+    double W;  // canvas width: x is clamped to [0, W]
+    std::vector<u32> row_of;  // per cell (sparse mode)
+    std::vector<Cell> cells;
+    std::vector<float> dense;  // dense mode: (W + 2) × h; used when the path touches many pixels
+    size_t stride = 0;
+    float *dp = nullptr;  // dense rows [y0, y0 + h) (dense.data() or a band of another Acc's buffer)
+
+    void put(int y, int x, double d) {
+        if (stride) {
+            dp[size_t(y) * stride + size_t(x)] += float(d);
+            return;
+        }
+        row_of.push_back(u32(y));
+        cells.push_back({x, float(d)});
+    }
+
+    void line(double ax, double ay, double bx, double by) {
+        ay -= y0;
+        by -= y0;
+        if (ay == by) return;
+        double dir = 1;
+        if (ay > by) {
+            std::swap(ax, bx);
+            std::swap(ay, by);
+            dir = -1;
+        }
+        if (by <= 0 || ay >= h) return;
+        double dxdy = (bx - ax) / (by - ay);
+        if (ay < 0) {
+            ax += -ay * dxdy;
+            ay = 0;
+        }
+        if (by > h) {
+            bx -= (by - h) * dxdy;
+            by = h;
+        }
+        // Split at x = 0 and x = W; parts outside are pinned to the edge (left: keeps winding for the row,
+        // right: contributes to no visible pixel).
+        double ts[4];
+        int nt = 0;
+        ts[nt++] = 0;
+        if ((ax - 0) * (bx - 0) < 0) ts[nt++] = (0 - ax) / (bx - ax);
+        if ((ax - W) * (bx - W) < 0) ts[nt++] = (W - ax) / (bx - ax);
+        ts[nt++] = 1;
+        if (nt == 4 && ts[1] > ts[2]) std::swap(ts[1], ts[2]);
+        for (int k = 0; k + 1 < nt; k++) {
+            double t0 = ts[k], t1 = ts[k + 1];
+            double px = std::clamp(ax + (bx - ax) * t0, 0.0, W), py = ay + (by - ay) * t0;
+            double qx = std::clamp(ax + (bx - ax) * t1, 0.0, W), qy = ay + (by - ay) * t1;
+            seg(px, py, qx, qy, dir);
+        }
+    }
+
+    void seg(double px, double py, double qx, double qy, double dir) {
+        if (qy <= py) return;
+        double dxdy = (qx - px) / (qy - py);
+        double x = px;
+        int yend = std::min(h, int(std::ceil(qy)));
+        int ystart = std::max(0, int(std::floor(py)));
+        auto step = [&](int y) {
+            double dy = std::min(double(y + 1), qy) - std::max(double(y), py);
+            double xnext = std::clamp(x + dxdy * dy, 0.0, W);
+            double d = dy * dir;
+            double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
+            double x0f = std::floor(x0);
+            int x0i = int(x0f);
+            int x1i = int(std::ceil(x1));
+            if (x1i <= x0i + 1) {
+                double xmf = 0.5 * (x + xnext) - x0f;
+                put(y, x0i, d - d * xmf);
+                put(y, x0i + 1, d * xmf);
+            } else {
+                double s = 1.0 / (x1 - x0);
+                double x0fr = x0 - x0f;
+                double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
+                double x1f = x1 - std::ceil(x1) + 1;
+                double am = 0.5 * s * x1f * x1f;
+                put(y, x0i, d * a0);
+                if (x1i == x0i + 2) {
+                    put(y, x0i + 1, d * (1 - a0 - am));
+                } else {
+                    double a1 = s * (1.5 - x0fr);
+                    put(y, x0i + 1, d * (a1 - a0));
+                    for (int xi = x0i + 2; xi < x1i - 1; xi++) put(y, xi, d * s);
+                    double a2 = a1 + double(x1i - x0i - 3) * s;
+                    put(y, x1i - 1, d * (1 - a2 - am));
+                }
+                put(y, x1i, d * am);
+            }
+            x = xnext;
+        };
+        int y = ystart;
+        // Dense steep runs: whole rows (dy = 1) whose x moves less than one pixel put two or three cells; the same
+        // arithmetic as step(), without its per-row branches.
+        if (stride && std::fabs(dxdy) < 1) {
+            int ya = std::max(0, int(std::ceil(py))), yb = std::min(yend, int(std::floor(qy)));
+            for (; y < ya && y < yend; y++) step(y);
+            for (; y < yb; y++) {
+                double xnext = std::clamp(x + dxdy, 0.0, W);
+                double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
+                double x0f = std::floor(x0);
+                int x0i = int(x0f);
+                float *row = dp + size_t(y) * stride + size_t(x0i);
+                if (int(std::ceil(x1)) <= x0i + 1) {
+                    double xmf = 0.5 * (x + xnext) - x0f;
+                    row[0] += float(dir - dir * xmf);
+                    row[1] += float(dir * xmf);
+                } else {
+                    double s = 1.0 / (x1 - x0);
+                    double x0fr = x0 - x0f;
+                    double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
+                    double x1f = x1 - std::ceil(x1) + 1;
+                    double am = 0.5 * s * x1f * x1f;
+                    row[0] += float(dir * a0);
+                    row[1] += float(dir * (1 - a0 - am));
+                    row[2] += float(dir * am);
+                }
+                x = xnext;
+            }
+        }
+        for (; y < yend; y++) step(y);
+    }
+};
+
+inline float apply_rule(double sum, Rule rule) {
+    double c = std::fabs(sum);
+    if (rule == Rule::Dust) {
+        c = -std::expm1(-c);
+    } else if (rule == Rule::EvenOdd) {
+        c = std::fmod(c, 2.0);
+        if (c > 1) c = 2 - c;
+    } else if (c > 1) {
+        c = 1;
+    }
+    if (c >= SOLID) return 1.f;
+    if (c < 1e-6) return 0.f;
+    return float(c);
+}
+
+}  // namespace
+
+SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
+    SpanMask m;
+    if (p.pts.empty() || !(p.bbox.x1 >= p.bbox.x0) || !(p.bbox.y1 >= p.bbox.y0)) return m;
+    if (p.bbox.x1 < 0 || p.bbox.x0 > W) return m;  // closed paths entirely left/right of the canvas
+    int y0 = std::max(0, int(std::floor(std::fmax(p.bbox.y0, -1.0))));
+    int y1 = std::min(H, int(std::ceil(std::fmin(p.bbox.y1, double(H) + 1))));
+    if (y1 <= y0) return m;
+    Acc acc{y0, y1 - y0, double(W), {}, {}, {}, 0};
+    // Per-thread scratch reused across calls (abismo makes ~1M small rasterisations): no allocation per call.
+    thread_local std::vector<u32> tl_row_of;
+    thread_local std::vector<Cell> tl_cells, tl_sorted;
+    thread_local std::vector<u32> tl_start;
+    acc.row_of.swap(tl_row_of);
+    acc.cells.swap(tl_cells);
+    acc.row_of.clear();
+    acc.cells.clear();
+    struct GiveBack {
+        Acc &a;
+        ~GiveBack() { a.row_of.swap(tl_row_of); a.cells.swap(tl_cells); }
+    } give_back{acc};
+    // Estimate the cells this path produces; above a fraction of the window area, dense accumulation wins.
+    double est = 0, abs_area = 0;
+    for (size_t s = 0; s < p.subpaths(); s++) {
+        auto sp = p.sub(s);
+        double sa = 0;
+        for (size_t i = 0; i < sp.size(); i++) {
+            const Pt &A = sp[i], &B = sp[(i + 1) % sp.size()];
+            sa += A.x * B.y - B.x * A.y;
+            double dy = std::fmin(std::fabs(B.y - A.y), double(y1 - y0));
+            double dx = std::fmin(std::fabs(B.x - A.x), double(W));
+            if (std::isfinite(dx) && std::isfinite(dy)) est += 2 * (dx + dy) + 2;
+        }
+        if (std::isfinite(sa)) abs_area += std::fabs(sa) / 2;
+    }
+    // LOD "dust" candidate: ≥ 10k edges enclosing ≤ 1 px² per edge (hair, needles, dust). Decided after
+    // accumulation (dense mode only), see below.
+    size_t edges = p.pts.size();
+    bool dust_candidate = edges >= 10000 && abs_area <= double(edges) && rule == Rule::NonZero;
+    double area = double(W + 2) * double(y1 - y0);
+    static const bool trace = getenv("PARROCHA_TRAZA") != nullptr;
+    if (trace) {
+        static std::atomic<u64> nd{0}, ns{0}, rows_d{0}, rows_s{0}, cells_est{0};
+        static bool reg = [] { atexit([] { fprintf(stderr, "rasterize: dense %llu (%llu rows), sparse %llu (%llu rows, est cells %llu)\n",
+            (unsigned long long)nd.load(), (unsigned long long)rows_d.load(), (unsigned long long)ns.load(), (unsigned long long)rows_s.load(), (unsigned long long)cells_est.load()); }); return true; }();
+        (void)reg;
+        if (est > area / 8) { nd++; rows_d += u64(y1 - y0); } else { ns++; rows_s += u64(y1 - y0); cells_est += u64(est); }
+    }
+    if (est > area / 8) {
+        acc.stride = size_t(W) + 2;
+        acc.dense.assign(acc.stride * size_t(y1 - y0), 0.f);
+        acc.dp = acc.dense.data();
+    } else {
+        acc.cells.reserve(size_t(est));
+        acc.row_of.reserve(size_t(est));
+    }
+    auto walk = [&](Acc &a) {
+        for (size_t s = 0; s < p.subpaths(); s++) {
+            auto sp = p.sub(s);
+            if (sp.size() < 2) continue;
+            for (size_t i = 0; i < sp.size(); i++) {
+                const Pt &A = sp[i], &B = sp[(i + 1) % sp.size()];  // implicit close
+                if (std::isfinite(A.x) && std::isfinite(A.y) && std::isfinite(B.x) && std::isfinite(B.y))
+                    a.line(A.x, A.y, B.x, B.y);
+            }
+        }
+    };
+    // Big dense paths: row bands accumulate in parallel, each into its own rows of the buffer (every edge is
+    // clipped to the band by line(); the band edge only re-derives x at its first row).
+    static const bool noband = getenv("PARROCHA_NOBAND") != nullptr;
+    unsigned hw = cpu_count();
+    auto rt0 = std::chrono::steady_clock::now();
+    struct RT {
+        std::chrono::steady_clock::time_point t;
+        const char *what;
+        bool on;
+        ~RT() { if (on) fprintf(stderr, "rasterize big: %s %.4fs\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count()); }
+    };
+    const bool big_trace = trace && est > 2e6;
+    if (acc.stride && !noband && est > 2e6 && y1 - y0 >= 64 && hw > 1) {
+        const int nb = std::min(y1 - y0, int(std::min(hw, 32u)) * 2);
+        std::atomic<int> next{0};
+        Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
+            for (int k; (k = next.fetch_add(1)) < nb;) {
+                int ya = int(i64(y1 - y0) * k / nb), yb = int(i64(y1 - y0) * (k + 1) / nb);
+                Acc b{y0 + ya, yb - ya, double(W), {}, {}, {}, acc.stride, acc.dense.data() + size_t(ya) * acc.stride};
+                walk(b);
+            }
+        });
+    } else {
+        walk(acc);
+    }
+    if (big_trace) fprintf(stderr, "rasterize big: %zu edges, est %.0f cells, walk %.4fs\n", edges, est, std::chrono::duration<double>(std::chrono::steady_clock::now() - rt0).count());
+    RT rt_rest{std::chrono::steady_clock::now(), "dust check + spans", big_trace};
+    int h = acc.h;
+    if (acc.stride && dust_candidate) {
+        // Dust: pieces overlap below pixel scale, so pixels accumulate arbitrary area sums S and almost never exactly
+        // one full layer. A solid shape (even with millions of edges) has interior pixels at exactly |S| = 1. For dust,
+        // S is mapped to the expected union 1 − e^(−S) of randomly placed pieces instead of min(1, S).
+        // Documented approximation (README, "Level of detail").
+        u64 covered = 0, unit = 0, over = 0;
+        for (int r = 0; r < h; r++) {
+            const float *row = acc.dense.data() + size_t(r) * acc.stride;
+            double sum = 0;
+            for (i32 x = 0; x < W; x++) {
+                sum += row[x];
+                double a = std::fabs(sum);
+                if (a < 0.01) continue;
+                covered++;
+                if (std::fabs(a - 1) < 1e-3) unit++;
+                else if (a > 1.01) over++;
+            }
+        }
+        if (covered && unit * 50 < covered && over * 20 > covered) {
+            rule = Rule::Dust;
+            if (getenv("PARROCHA_TRAZA"))
+                fprintf(stderr, "dust path: %zu edges, %.1f px², %llu covered, %llu unit, %llu over\n", edges, abs_area,
+                        (unsigned long long)covered, (unsigned long long)unit, (unsigned long long)over);
+        }
+    }
+    if (acc.stride) {
+        m.y0 = y0;
+        m.h = h;
+        m.row.resize(size_t(h) + 1);
+        for (int r = 0; r < h; r++) {
+            u32 first = u32(m.spans.size());
+            m.row[size_t(r)] = first;
+            const float *row = acc.dense.data() + size_t(r) * acc.stride;
+            double sum = 0;
+            for (i32 x = 0; x < W; x++) {
+                sum += row[x];
+                float a = apply_rule(sum, rule);
+                if (a <= 0.f) continue;
+                if (m.spans.size() > first && m.spans.back().x1 == x && m.spans.back().a == a) m.spans.back().x1 = x + 1;
+                else m.spans.push_back({x, x + 1, a});
+            }
+        }
+        m.row[size_t(h)] = u32(m.spans.size());
+        return m;
+    }
+    // Counting sort by row, then by x within each row.
+    std::vector<u32> &start = tl_start;
+    start.assign(size_t(h) + 1, 0);
+    for (u32 r : acc.row_of) start[r + 1]++;
+    for (int r = 0; r < h; r++) start[size_t(r) + 1] += start[size_t(r)];
+    std::vector<Cell> &sorted = tl_sorted;
+    sorted.resize(acc.cells.size());
+    {
+        thread_local std::vector<u32> fillp;
+        fillp.assign(start.begin(), start.end() - 1);
+        for (size_t i = 0; i < acc.cells.size(); i++) sorted[fillp[acc.row_of[i]]++] = acc.cells[i];
+    }
+    acc.cells.clear();
+    acc.row_of.clear();
+    m.y0 = y0;
+    m.h = h;
+    m.row.resize(size_t(h) + 1);
+    for (int r = 0; r < h; r++) {
+        u32 first = u32(m.spans.size());
+        m.row[size_t(r)] = first;
+        Cell *b = sorted.data() + start[size_t(r)], *e = sorted.data() + start[size_t(r) + 1];
+        std::sort(b, e, [](const Cell &u, const Cell &v) { return u.x < v.x; });
+        double sum = 0;
+        for (Cell *c = b; c < e;) {
+            i32 x = c->x;
+            while (c < e && c->x == x) sum += (c++)->d;
+            if (x >= W) break;
+            i32 xn = c < e ? c->x : W;
+            float a = apply_rule(sum, rule);
+            i32 sx = std::max(x, 0), ex = std::min(xn, W);
+            if (a > 0.f && ex > sx) {
+                if (m.spans.size() > first && m.spans.back().x1 == sx && m.spans.back().a == a)
+                    m.spans.back().x1 = ex;
+                else
+                    m.spans.push_back({sx, ex, a});
+            }
+        }
+    }
+    m.row[size_t(h)] = u32(m.spans.size());
+    return m;
+}
+
+// Pixel coverage of A ∩ B is unknown from the two coverages alone; it lies in [max(0, a+b−1), min(a, b)].
+// min(a, b) is exact when one shape contains the other inside the pixel (nested clips, the common case)
+// and the product a·b is exact for independent orthogonal edges. We take min: nested clips (onion skins,
+// clip-in-clip forms) would otherwise darken geometrically with depth.
+SpanMask intersect(const SpanMask &a, const SpanMask &b) {
+    SpanMask m;
+    int y0 = std::max(a.y0, b.y0), y1 = std::min(a.y0 + a.h, b.y0 + b.h);
+    if (y1 <= y0) return m;
+    m.y0 = y0;
+    m.h = y1 - y0;
+    m.row.resize(size_t(m.h) + 1);
+    for (int y = y0; y < y1; y++) {
+        u32 first = u32(m.spans.size());
+        m.row[size_t(y - y0)] = first;
+        auto ra = a.at_row(y), rb = b.at_row(y);
+        size_t i = 0, j = 0;
+        while (i < ra.size() && j < rb.size()) {
+            i32 x0 = std::max(ra[i].x0, rb[j].x0), x1 = std::min(ra[i].x1, rb[j].x1);
+            if (x1 > x0) {
+                float v = std::min(ra[i].a, rb[j].a);
+                if (v > 0.f) {
+                    if (m.spans.size() > first && m.spans.back().x1 == x0 && m.spans.back().a == v)
+                        m.spans.back().x1 = x1;
+                    else
+                        m.spans.push_back({x0, x1, v});
+                }
+            }
+            if (ra[i].x1 < rb[j].x1) i++;
+            else j++;
+        }
+    }
+    m.row[size_t(m.h)] = u32(m.spans.size());
+    return m;
+}
+
+Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)) {
+    if (transparent) {
+        rgb.assign(size_t(w_) * size_t(h_) * 3, 0.f);
+        alpha.assign(size_t(w_) * size_t(h_), 0.f);
+    } else {
+        rgb.resize(size_t(w_) * size_t(h_) * 3);  // uninitialised: every row is a deferred white run
+        for (Deferred &d : def_) {
+            d.x0 = 0;
+            d.x1 = w_;
+            d.c[0] = d.c[1] = d.c[2] = 1.f;
+        }
+    }
+}
+
+void Canvas::materialize(int y, i32 a, i32 b) {
+    const Deferred &d = def_[size_t(y)];
+    a = std::max(a, d.x0);
+    b = std::min(b, d.x1);
+    if (b <= a) return;
+    float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(a)) * 3;
+    for (i32 x = a; x < b; x++, p += 3) {
+        p[0] = d.c[0];
+        p[1] = d.c[1];
+        p[2] = d.c[2];
+    }
+    if (!alpha.empty()) std::fill_n(alpha.begin() + i64(size_t(y) * size_t(w) + size_t(a)), b - a, 1.f);
+}
+
+void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], float ga) {
+    static const bool nopaint = getenv("PARROCHA_NOPAINT") != nullptr;  // profiling aid
+    if (nopaint) return;
+    Deferred &d = def_[size_t(y)];
+    for (const Span &s : spans) {
+        float c = s.a * ga;
+        if (c >= SOLID && s.x1 - s.x0 >= 2) {
+            // Opaque run: becomes the row's deferred run; what the old one covered outside it gets written.
+            if (d.x1 > d.x0) {
+                materialize(y, d.x0, s.x0);
+                materialize(y, s.x1, d.x1);
+            }
+            d.x0 = s.x0;
+            d.x1 = s.x1;
+            d.c[0] = col[0];
+            d.c[1] = col[1];
+            d.c[2] = col[2];
+            continue;
+        }
+        if (d.x1 > d.x0 && s.x0 < d.x1 && s.x1 > d.x0) {
+            // Blending over deferred pixels: write the overlap, keep the larger remaining side deferred.
+            i32 oa = std::max(s.x0, d.x0), ob = std::min(s.x1, d.x1);
+            materialize(y, oa, ob);
+            if (oa - d.x0 >= d.x1 - ob) {
+                materialize(y, ob, d.x1);
+                d.x1 = oa;
+            } else {
+                materialize(y, d.x0, oa);
+                d.x0 = ob;
+            }
+        }
+        float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(s.x0)) * 3;
+        if (!alpha.empty()) {
+            float *al = alpha.data() + size_t(y) * size_t(w);
+            for (i32 x = s.x0; x < s.x1; x++) al[x] += (1.f - al[x]) * c;
+        }
+        if (c >= SOLID) {
+            for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+                p[0] = col[0];
+                p[1] = col[1];
+                p[2] = col[2];
+            }
+        } else {
+            for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+                p[0] += (col[0] - p[0]) * c;
+                p[1] += (col[1] - p[1]) * c;
+                p[2] += (col[2] - p[2]) * c;
+            }
+        }
+    }
+}
+
+namespace {
+float blend_sep(int mode, float b, float s) {
+    switch (mode) {
+    case 1: return b * s;
+    case 2: return b + s - b * s;
+    case 3: return blend_sep(8, s, b);  // Overlay = HardLight with operands swapped
+    case 4: return std::min(b, s);
+    case 5: return std::max(b, s);
+    case 6: return b <= 0 ? 0 : s >= 1 ? 1 : std::min(1.f, b / (1 - s));
+    case 7: return b >= 1 ? 1 : s <= 0 ? 0 : 1 - std::min(1.f, (1 - b) / s);
+    case 8: return s <= 0.5f ? b * 2 * s : blend_sep(2, b, 2 * s - 1);
+    case 9: {
+        if (s <= 0.5f) return b - (1 - 2 * s) * b * (1 - b);
+        float d = b <= 0.25f ? ((16 * b - 12) * b + 4) * b : std::sqrt(b);
+        return b + (2 * s - 1) * (d - b);
+    }
+    case 10: return std::fabs(b - s);
+    case 11: return b + s - 2 * b * s;
+    default: return s;
+    }
+}
+float lum(const float *c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+void clip_color(float *c) {
+    float l = lum(c), n = std::min({c[0], c[1], c[2]}), x = std::max({c[0], c[1], c[2]});
+    for (int k = 0; k < 3; k++) {
+        if (n < 0) c[k] = l + (c[k] - l) * l / (l - n);
+        if (x > 1) c[k] = l + (c[k] - l) * (1 - l) / (x - l);
+    }
+}
+void set_lum(const float *c, float l, float *o) {
+    float d = l - lum(c);
+    for (int k = 0; k < 3; k++) o[k] = c[k] + d;
+    clip_color(o);
+}
+float sat(const float *c) { return std::max({c[0], c[1], c[2]}) - std::min({c[0], c[1], c[2]}); }
+void set_sat(const float *c, float s, float *o) {
+    float mx = std::max({c[0], c[1], c[2]}), mn = std::min({c[0], c[1], c[2]});
+    for (int k = 0; k < 3; k++) o[k] = mx > mn ? (c[k] - mn) * s / (mx - mn) : 0;
+}
+void blend_px(int mode, const float *b, const float *s, float *o) {
+    if (mode <= 11) {
+        for (int k = 0; k < 3; k++) o[k] = blend_sep(mode, b[k], s[k]);
+        return;
+    }
+    float t[3];
+    switch (mode) {
+    case 12: set_sat(s, sat(b), t); set_lum(t, lum(b), o); return;
+    case 13: set_sat(b, sat(s), t); set_lum(t, lum(b), o); return;
+    case 14: set_lum(s, lum(b), o); return;
+    default: set_lum(b, lum(s), o); return;
+    }
+}
+}  // namespace
+
+void Canvas::shade_row(int y, std::span<const Span> spans, const Shader &sh, float ga) {
+    Deferred &d = def_[size_t(y)];
+    thread_local std::vector<float> sbuf_;  // rows may shade in parallel
+    for (const Span &s : spans) {
+        if (d.x1 > d.x0 && s.x0 < d.x1 && s.x1 > d.x0) {  // per-pixel colours: write the deferred run out
+            materialize(y, d.x0, d.x1);
+            d.x1 = d.x0;
+        }
+        sbuf_.resize(size_t(s.x1 - s.x0) * 4);
+        sh(y, s.x0, s.x1, sbuf_.data());
+        float c = s.a * ga;
+        float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(s.x0)) * 3;
+        float *al = alpha.empty() ? nullptr : alpha.data() + size_t(y) * size_t(w);
+        for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+            const float *q = sbuf_.data() + size_t(x - s.x0) * 4;  // premultiplied
+            float bl[4];
+            if (blend && q[3] > 0) {
+                const float src[3] = {q[0] / q[3], q[1] / q[3], q[2] / q[3]};
+                // ISO 32000 §11.3.6: the blend acts only where the backdrop has coverage:
+                // mixed = (1 − αb)·Cs + αb·B(Cb, Cs), with Cb the backdrop colour (un-premultiplied).
+                const float ab = al ? al[x] : 1.f;
+                if (ab >= 1.f) blend_px(blend, p, src, bl);
+                else if (ab > 0.f) {
+                    const float cb[3] = {p[0] / ab, p[1] / ab, p[2] / ab};
+                    blend_px(blend, cb, src, bl);
+                    for (int k = 0; k < 3; k++) bl[k] = (1.f - ab) * src[k] + ab * bl[k];
+                } else {
+                    bl[0] = src[0]; bl[1] = src[1]; bl[2] = src[2];
+                }
+                bl[0] *= q[3]; bl[1] *= q[3]; bl[2] *= q[3]; bl[3] = q[3];
+                q = bl;
+            }
+            float k = 1.f - q[3] * c;
+            p[0] = p[0] * k + q[0] * c;
+            p[1] = p[1] * k + q[1] * c;
+            p[2] = p[2] * k + q[2] * c;
+            if (al) al[x] = al[x] * k + q[3] * c;
+        }
+    }
+}
+
+void Canvas::paint_shader(const SpanMask &m0, const Shader &sh, float ga, const SpanMask *clip) {
+    if (!q_.empty()) drain();
+    if (m0.empty() || !(ga > 0.f)) return;
+    SpanMask xm;
+    const SpanMask &m = clip ? (xm = intersect(m0, *clip), xm) : m0;
+    // Rows are independent (each touches only its own canvas row): large areas shade in parallel.
+    u64 px = 0;
+    for (const Span &sp : m.spans) px += u64(sp.x1 - sp.x0);
+    unsigned nt = std::max(1u, std::min({cpu_count(), 32u, unsigned(px / 16384 + 1), unsigned(m.h)}));
+    if (nt == 1) {
+        for (int r = 0; r < m.h; r++) shade_row(m.y0 + r, m.at_row(m.y0 + r), sh, ga);
+        return;
+    }
+    std::atomic<int> next{0};
+    auto work = [&]() {
+        for (int r; (r = next.fetch_add(4)) < m.h;)
+            for (int k = r; k < std::min(m.h, r + 4); k++) shade_row(m.y0 + k, m.at_row(m.y0 + k), sh, ga);
+    };
+    Pool::get().parallel_for(int(nt), [&](int) { work(); });
+}
+
+void Canvas::paint(const SpanMask &m, const float color[3], float alpha, const SpanMask *clip) {
+    if (!q_.empty()) drain();
+    if (m.empty() || !(alpha > 0.f)) return;
+    if (clip) {
+        SpanMask x = intersect(m, *clip);
+        for (int r = 0; r < x.h; r++) paint_row(x.y0 + r, x.at_row(x.y0 + r), color, alpha);
+        return;
+    }
+    for (int r = 0; r < m.h; r++) paint_row(m.y0 + r, m.at_row(m.y0 + r), color, alpha);
+}
+
+void Canvas::paint_image(int x0, int y0, int iw, int ih, const float *src, const u8 *valid, const SpanMask *clip) {
+    if (!q_.empty()) drain();
+    for (int r = 0; r < ih; r++) {
+        int y = y0 + r;
+        if (y < 0 || y >= h) continue;
+        Deferred &d = def_[size_t(y)];
+        if (d.x1 > d.x0) {
+            materialize(y, d.x0, d.x1);
+            d.x1 = d.x0;
+        }
+        auto put = [&](i32 xa, i32 xb, float cov) {
+            xa = std::max(xa, std::max(x0, 0));
+            xb = std::min(xb, std::min(x0 + iw, w));
+            for (i32 x = xa; x < xb; x++) {
+                size_t si = size_t(r) * size_t(iw) + size_t(x - x0);
+                if (!valid[si]) continue;
+                float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(x)) * 3;
+                const float *c = src + si * 3;
+                float bl[3];
+                if (blend) {
+                    const float ab = alpha.empty() ? 1.f : alpha[size_t(y) * size_t(w) + size_t(x)];
+                    if (ab >= 1.f) blend_px(blend, p, c, bl);
+                    else if (ab > 0.f) {
+                        const float cb[3] = {p[0] / ab, p[1] / ab, p[2] / ab};
+                        blend_px(blend, cb, c, bl);
+                        for (int k = 0; k < 3; k++) bl[k] = (1.f - ab) * c[k] + ab * bl[k];
+                    } else {
+                        bl[0] = c[0]; bl[1] = c[1]; bl[2] = c[2];
+                    }
+                    c = bl;
+                }
+                p[0] += (c[0] - p[0]) * cov;
+                p[1] += (c[1] - p[1]) * cov;
+                p[2] += (c[2] - p[2]) * cov;
+                if (!alpha.empty()) alpha[size_t(y) * size_t(w) + size_t(x)] += (1.f - alpha[size_t(y) * size_t(w) + size_t(x)]) * cov;
+            }
+        };
+        if (!clip) put(x0, x0 + iw, img_alpha);
+        else for (const Span &sp : clip->at_row(y)) put(sp.x0, sp.x1, sp.a * img_alpha);
+    }
+}
+
+void Canvas::fill(const Polys &p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+    if (!(alpha > 0.f)) return;
+    // Only fills tall enough to be worth a task are queued; the rest paint now (after the queue, keeping order).
+    static const bool off = getenv("PARROCHA_NOQUEUE") != nullptr;
+    double rows = std::fmin(p.bbox.y1, double(h)) - std::fmax(p.bbox.y0, 0.0);
+    if (off || !(rows >= 24) || cpu_count() < 2) {
+        if (!q_.empty()) drain();
+        SpanMask m = rasterize(p, rule, w, h);
+        paint(m, color, alpha, clip.get());
+        return;
+    }
+    q_.push_back(QFill{p, rule, {color[0], color[1], color[2]}, alpha, clip});
+    q_pts_ += p.pts.size();
+    if (q_.size() >= 1024 || q_pts_ >= (size_t(1) << 22)) drain();
+}
+
+void Canvas::drain() {
+    if (q_.empty()) return;
+    std::vector<QFill> q;
+    q.swap(q_);
+    q_pts_ = 0;
+    const size_t n = q.size();
+    std::vector<SpanMask> masks(n);
+    auto one = [&](size_t i) {
+        SpanMask m = rasterize(q[i].p, q[i].rule, w, h);
+        masks[i] = q[i].clip && !m.empty() ? intersect(m, *q[i].clip) : std::move(m);
+    };
+    unsigned nt = std::min<unsigned>({cpu_count(), 32u, unsigned(n)});
+    if (nt <= 1) {
+        for (size_t i = 0; i < n; i++) one(i);
+    } else {
+        std::atomic<size_t> next{0};
+        Pool::get().parallel_for(int(nt), [&](int) {
+            for (size_t i; (i = next.fetch_add(1)) < n;) one(i);
+        });
+    }
+    // Paint in queue order; rows are independent, so row bands paint in parallel with the same result.
+    auto band = [&](int ya, int yb) {
+        for (size_t i = 0; i < n; i++) {
+            const SpanMask &m = masks[i];
+            int a = std::max(ya, m.y0), b = std::min(yb, m.y0 + m.h);
+            for (int y = a; y < b; y++) paint_row(y, m.at_row(y), q[i].c, q[i].a);
+        }
+    };
+    if (nt <= 1) {
+        band(0, h);
+        return;
+    }
+    const int nb = int(nt) * 4;
+    std::atomic<int> nextb{0};
+    Pool::get().parallel_for(int(nt), [&](int) {
+        for (int k; (k = nextb.fetch_add(1)) < nb;) band(int(i64(h) * k / nb), int(i64(h) * (k + 1) / nb));
+    });
+}
+
+void Canvas::flush() {
+    if (!q_.empty()) drain();
+    for (int y = 0; y < h; y++) {
+        Deferred &d = def_[size_t(y)];
+        if (d.x1 > d.x0) materialize(y, d.x0, d.x1);
+        d.x1 = d.x0;
+    }
+}
+
+void Canvas::to_rgb8(std::vector<u8> &out) {
+    if (!q_.empty()) drain();
+    // Deferred runs convert straight from their colour (never touching the float rows under them); rows in
+    // parallel when the canvas is large.
+    out.resize(rgb.size());
+    auto cv8 = [](float v) { return u8(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f); };
+    auto row = [&](int y) {
+        Deferred &d = def_[size_t(y)];
+        const float *src = rgb.data() + size_t(y) * size_t(w) * 3;
+        u8 *dst = out.data() + size_t(y) * size_t(w) * 3;
+        i32 a = d.x1 > d.x0 ? d.x0 : w, b = d.x1 > d.x0 ? d.x1 : w;
+        for (size_t i = 0; i < size_t(a) * 3; i++) dst[i] = cv8(src[i]);
+        if (b > a) {
+            u8 c0 = cv8(d.c[0]), c1 = cv8(d.c[1]), c2 = cv8(d.c[2]);
+            for (i32 x = a; x < b; x++) {
+                dst[size_t(x) * 3] = c0;
+                dst[size_t(x) * 3 + 1] = c1;
+                dst[size_t(x) * 3 + 2] = c2;
+            }
+        }
+        for (size_t i = size_t(b) * 3; i < size_t(w) * 3; i++) dst[i] = cv8(src[i]);
+    };
+    size_t px = size_t(w) * size_t(h);
+    int nt = int(std::max(1u, std::min({16u, cpu_count(), unsigned(px / 65536 + 1), unsigned(std::max(1, h))})));
+    if (nt == 1) {
+        for (int y = 0; y < h; y++) row(y);
+        return;
+    }
+    Pool::get().parallel_for(nt, [&](int t) {
+        for (int y = int(i64(h) * t / nt); y < int(i64(h) * (t + 1) / nt); y++) row(y);
+    });
+}
+
+}  // namespace parrocha

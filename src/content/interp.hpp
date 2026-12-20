@@ -1,0 +1,15 @@
+// Content-stream interpreter (M1: immediate mode onto a Canvas; the display list comes with M3).
+#pragma once
+#include "../doc/document.hpp"
+#include "../render/raster.hpp"
+
+namespace parrocha {
+
+struct RenderStats {
+    u64 ops = 0, fills = 0, strokes = 0, clips = 0, forms = 0, skipped = 0, images = 0;
+};
+
+// Draws the page into `cv` (already sized). `base` maps default user space to device pixels.
+Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &base, Canvas &cv);
+
+}  // namespace parrocha

@@ -1,0 +1,4915 @@
+#include "interp.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <array>
+#include <atomic>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "../func/type4.hpp"
+#include "../base/pool.hpp"
+#include "../font/sfnt.hpp"
+#include "../font/type1.hpp"
+#include <span>
+#include <optional>
+#include "../filter/inflate.hpp"
+#include "tokpipe.hpp"
+#include <functional>
+#include <sys/mman.h>
+#include <mutex>
+#include <condition_variable>
+#include <map>
+#include <chrono>
+#include <memory>
+#include <string>
+
+namespace parrocha {
+namespace {
+
+constexpr double PI = 3.14159265358979323846;
+
+// ------------------------------------------------------------------------------------------ paths
+
+enum class Verb : u8 { Move, Line, Cubic, Close };
+
+struct Path {
+    std::vector<Verb> verbs;
+    std::vector<Pt> pts;  // user space
+    Pt cur{}, start{};
+    bool has_cur = false;
+    void clear() {
+        verbs.clear();
+        pts.clear();
+        has_cur = false;
+    }
+    void move(Pt p) {
+        verbs.push_back(Verb::Move);
+        pts.push_back(p);
+        cur = start = p;
+        has_cur = true;
+    }
+    void line(Pt p) {
+        if (!has_cur) return move(p);
+        verbs.push_back(Verb::Line);
+        pts.push_back(p);
+        cur = p;
+    }
+    void cubic(Pt a, Pt b, Pt c) {
+        if (!has_cur) move(a);
+        verbs.push_back(Verb::Cubic);
+        pts.push_back(a);
+        pts.push_back(b);
+        pts.push_back(c);
+        cur = c;
+    }
+    void close() {
+        if (!has_cur) return;
+        verbs.push_back(Verb::Close);
+        cur = start;
+    }
+};
+
+// Flattens a path through matrix `m` into polylines; `tol` is the flattening tolerance in output units.
+// `closed` (optional) receives, per subpath, whether it was explicitly closed.
+void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bool> *closed = nullptr) {
+    out.clear();
+    if (closed) closed->clear();
+    size_t k = 0;
+    Pt last{};
+    for (Verb v : p.verbs) {
+        switch (v) {
+        case Verb::Move:
+            last = m.apply(p.pts[k++]);
+            out.move(last);
+            if (closed) closed->push_back(false);
+            break;
+        case Verb::Line:
+            last = m.apply(p.pts[k++]);
+            out.line(last);
+            break;
+        case Verb::Cubic: {
+            Pt a = last, b = m.apply(p.pts[k]), c = m.apply(p.pts[k + 1]), d = m.apply(p.pts[k + 2]);
+            k += 3;
+            double ddx = std::fmax(std::fabs(a.x - 2 * b.x + c.x), std::fabs(b.x - 2 * c.x + d.x));
+            double ddy = std::fmax(std::fabs(a.y - 2 * b.y + c.y), std::fabs(b.y - 2 * c.y + d.y));
+            double dd = std::hypot(ddx, ddy);
+            int n = int(std::ceil(std::sqrt(0.75 * dd / tol)));
+            n = std::clamp(n, 1, 512);
+            if (!std::isfinite(dd)) n = 1;
+            for (int i = 1; i <= n; i++) {
+                double t = double(i) / n, u = 1 - t;
+                double w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+                out.line({w0 * a.x + w1 * b.x + w2 * c.x + w3 * d.x, w0 * a.y + w1 * b.y + w2 * c.y + w3 * d.y});
+            }
+            last = d;
+            break;
+        }
+        case Verb::Close:
+            if (closed && !closed->empty()) closed->back() = true;
+            if (!out.starts.empty()) last = out.pts[out.starts.back()];
+            break;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ stroker
+
+struct StrokeStyle {
+    double width = 1;  // user space
+    int cap = 0, join = 0;
+    double miter = 10;
+    std::vector<double> dash;
+    double phase = 0;
+};
+
+// Each piece is added as its own positively oriented polygon; nonzero fill gives their union.
+struct Stroker {
+    Polys &out;
+    const Mat &m;    // user -> device
+    double hw;       // half width, user space
+    int round_n;     // segments for round joins/caps
+    // Hairline LOD (device width < 0.5 px): joins are dropped and caps become a square extension. Under the
+    // non-zero union a join only adds its outer wedge, at most ~w²/2 px² per vertex; galgo does the same.
+    bool thin = false;
+
+    void poly(std::initializer_list<Pt> user) {
+        double area = 0;
+        Pt prev = *(user.end() - 1);
+        for (const Pt &p : user) {
+            area += prev.x * p.y - p.x * prev.y;
+            prev = p;
+        }
+        bool first = true;
+        auto put = [&](const Pt &p) {
+            Pt d = m.apply(p);
+            if (first) { out.move(d); first = false; }
+            else out.line(d);
+        };
+        if (area >= 0) for (const Pt &p : user) put(p);
+        else for (auto it = user.end(); it != user.begin();) put(*--it);
+    }
+    void circle(Pt c) {
+        bool first = true;
+        double sign = m.det() >= 0 ? 1 : -1;  // keep device orientation consistent
+        for (int i = 0; i < round_n; i++) {
+            double a = sign * 2 * PI * i / round_n;
+            Pt d = m.apply({c.x + hw * std::cos(a), c.y + hw * std::sin(a)});
+            if (first) { out.move(d); first = false; }
+            else out.line(d);
+        }
+    }
+    static Pt norm(Pt a, Pt b, double hw) {
+        double dx = b.x - a.x, dy = b.y - a.y, l = std::hypot(dx, dy);
+        return {-dy / l * hw, dx / l * hw};
+    }
+    void segment(Pt a, Pt b) {
+        Pt n = norm(a, b, hw);
+        poly({{a.x + n.x, a.y + n.y}, {b.x + n.x, b.y + n.y}, {b.x - n.x, b.y - n.y}, {a.x - n.x, a.y - n.y}});
+    }
+    void join(Pt a, Pt v, Pt b, int style, double miter) {
+        Pt n1 = norm(a, v, hw), n2 = norm(v, b, hw);
+        double cross = (v.x - a.x) * (b.y - v.y) - (v.y - a.y) * (b.x - v.x);
+        if (std::fabs(cross) < 1e-18 && (v.x - a.x) * (b.x - v.x) + (v.y - a.y) * (b.y - v.y) > 0) return;  // straight
+        if (style == 1) {
+            circle(v);
+            return;
+        }
+        // Outer side: opposite to the turn direction.
+        double s = cross > 0 ? -1 : 1;
+        Pt p1{v.x + s * n1.x, v.y + s * n1.y}, p2{v.x + s * n2.x, v.y + s * n2.y};
+        poly({v, p1, p2});
+        if (style == 0) {
+            // Miter: tip where the offset lines meet; limit is 1/sin(θ/2).
+            double cosang = (n1.x * n2.x + n1.y * n2.y) / (hw * hw);
+            double ratio = std::sqrt(2.0 / std::fmax(1e-12, 1 + cosang));
+            if (ratio <= miter) {
+                Pt mid{(n1.x + n2.x) / 2, (n1.y + n2.y) / 2};
+                double ml = std::hypot(mid.x, mid.y);
+                if (ml > 1e-300) {
+                    double tl = hw * ratio;
+                    Pt tip{v.x + s * mid.x / ml * tl, v.y + s * mid.y / ml * tl};
+                    poly({p1, tip, p2});
+                }
+            }
+        }
+    }
+    void cap(Pt end, Pt from, int style) {
+        if (style == 1) circle(end);
+        else if (style == 2) {
+            double dx = end.x - from.x, dy = end.y - from.y, l = std::hypot(dx, dy);
+            Pt t{dx / l * hw, dy / l * hw}, n{-t.y, t.x};
+            poly({{end.x + n.x, end.y + n.y}, {end.x + n.x + t.x, end.y + n.y + t.y},
+                  {end.x - n.x + t.x, end.y - n.y + t.y}, {end.x - n.x, end.y - n.y}});
+        }
+    }
+    // One polyline (user space).
+    void polyline(std::span<const Pt> p, bool closed, const StrokeStyle &st) {
+        // Drop zero-length steps.
+        std::vector<Pt> q;
+        q.reserve(p.size());
+        for (const Pt &x : p)
+            if (q.empty() || x.x != q.back().x || x.y != q.back().y) q.push_back(x);
+        if (closed && q.size() > 2 && q.front().x == q.back().x && q.front().y == q.back().y) q.pop_back();
+        if (q.size() == 1) {  // a dot
+            if (st.cap == 1) circle(q[0]);
+            else if (st.cap == 2) poly({{q[0].x - hw, q[0].y - hw}, {q[0].x + hw, q[0].y - hw},
+                                        {q[0].x + hw, q[0].y + hw}, {q[0].x - hw, q[0].y + hw}});
+            return;
+        }
+        size_t n = q.size();
+        size_t segs = closed ? n : n - 1;
+        for (size_t i = 0; i < segs; i++) segment(q[i], q[(i + 1) % n]);
+        if (thin) {
+            if (!closed && st.cap != 0) {
+                cap(q[0], q[1], 2);
+                cap(q[n - 1], q[n - 2], 2);
+            }
+            return;
+        }
+        for (size_t i = closed ? 0 : 1; i < (closed ? n : n - 1); i++)
+            join(q[(i + n - 1) % n], q[i], q[(i + 1) % n], st.join, st.miter);
+        if (!closed) {
+            cap(q[0], q[1], st.cap);
+            cap(q[n - 1], q[n - 2], st.cap);
+        }
+    }
+};
+
+// ------------------------------------------------------------------------------------------ state
+
+struct GState {
+    Mat ctm;
+    float fill[3] = {0, 0, 0}, stroke[3] = {0, 0, 0};
+    int fill_n = 1, stroke_n = 1;          // components of the current colour spaces
+    bool fill_pattern = false, stroke_pattern = false;
+    std::shared_ptr<const struct ColorConv> fill_conv, stroke_conv;  // special colour spaces, else null
+    Obj fill_pat, stroke_pat;  // pattern objects when the colour space is /Pattern
+    float fa = 1, sa = 1;
+    int bm = 0;  // blend mode (Canvas::blend numbering)
+    StrokeStyle ss;
+    std::shared_ptr<SpanMask> clip;
+    // Text state (Tm/Tlm live in the interpreter: they are not part of the graphics state).
+    double tc = 0, tw = 0, th = 1, tl = 0, tfs = 0, rise = 0;
+    int tr = 0;
+    struct FontEntry *font = nullptr;
+};
+
+struct FontEntry {
+    std::shared_ptr<Type1Font> t1;  // null: font kind not drawn yet (TrueType, CFF, Type 3)
+    std::shared_ptr<TrueTypeFont> tt;  // embedded TrueType (simple or CIDFontType2)
+    std::shared_ptr<CffFont> cff;      // embedded CFF (Type1C, CIDFontType0C, OpenType)
+    u32 gid[256] = {};                 // simple TrueType: code → glyph id (0 none)
+    bool cid = false;                  // Type0: 2-byte codes (Identity CMaps), CID → GID
+    std::vector<u16> cid2gid;          // empty: identity
+    std::unordered_map<u32, double> cidw;  // CID → width / 1000
+    double dw = 1.0;
+    bool outline() const { return t1 || tt || cff; }
+    const double *fm() const { return t1 ? t1->matrix : tt ? tt->matrix : cff ? cff->matrix : nullptr; }
+    const GlyphPath *glyph_cid(u32 c) {
+        u32 g = cid2gid.empty() ? c : c < cid2gid.size() ? cid2gid[c] : 0;
+        if (tt) return g ? tt->glyph(g) : nullptr;
+        if (cff) { g = cff->cid_keyed() ? cff->gid_of_cid(c) : g; return g ? cff->glyph(g) : nullptr; }
+        return nullptr;
+    }
+    double cid_width(u32 c) const { auto it = cidw.find(c); return it != cidw.end() ? it->second : dw; }
+    bool t3 = false;                // Type 3: glyphs are content streams (CharProcs)
+    double t3m[6] = {0.001, 0, 0, 0.001, 0, 0};
+    Obj t3procs, t3res;
+    double widths[256];             // glyph space / 1000
+    std::string names[256];
+    // Glyph per code, looked up once: 0 unknown yet, 1 none, else the GlyphPath.
+    uintptr_t glyph_cache[256] = {};
+    // Glyph dust (ink area and centroid) per code, filled on first use.
+    double dust_area[256], dust_cx[256], dust_cy[256];
+    bool dust_have[256] = {};
+    const GlyphPath *glyph_for(unsigned char ch) {
+        uintptr_t v = glyph_cache[ch];
+        if (v == 0) {
+            const GlyphPath *gp = (t1 && !names[ch].empty()) ? t1->glyph(names[ch])
+                                  : tt                            ? (gid[ch] ? tt->glyph(gid[ch]) : nullptr)
+                                  : (cff && !names[ch].empty())   ? cff->glyph_named(names[ch])
+                                                                  : nullptr;
+            v = gp ? uintptr_t(gp) : 1;
+            glyph_cache[ch] = v;
+        }
+        return v == 1 ? nullptr : reinterpret_cast<const GlyphPath *>(v);
+    }
+};
+
+
+// Operators as packed integers (≤ 3 bytes plus length), so dispatch compares integers, not strings.
+template <size_t N>
+constexpr u32 opcode(const char (&s)[N]) {
+    u32 v = u32(N - 1) << 24;
+    for (size_t i = 0; i + 1 < N && i < 3; i++) v |= u32(u8(s[i])) << (8 * i);
+    return v;
+}
+inline u32 opcode_rt(std::string_view s) {
+    u32 v = u32(s.size()) << 24;
+    for (size_t i = 0; i < s.size() && i < 3; i++) v |= u32(u8(s[i])) << (8 * i);
+    return v;
+}
+
+void cmyk_rgb(const double *c, float out[3]) {
+    double k = c[3];
+    out[0] = float((1 - std::fmin(1, c[0] + k)));
+    out[1] = float((1 - std::fmin(1, c[1] + k)));
+    out[2] = float((1 - std::fmin(1, c[2] + k)));
+}
+
+void to_rgb(const double *v, int n, float out[3]) {
+    auto cl = [](double x) { return float(std::clamp(std::isfinite(x) ? x : 0.0, 0.0, 1.0)); };
+    if (n == 1) out[0] = out[1] = out[2] = cl(v[0]);
+    else if (n == 3) { out[0] = cl(v[0]); out[1] = cl(v[1]); out[2] = cl(v[2]); }
+    else if (n == 4) {
+        double c[4] = {cl(v[0]), cl(v[1]), cl(v[2]), cl(v[3])};
+        cmyk_rgb(c, out);
+    }
+}
+
+// A PDF function (ISO 32000 §7.10) evaluated one point at a time: types 0 (sampled, multilinear), 2
+// (exponential), 3 (stitching), 4 (PostScript, via the Type4 compiler) and arrays of 1-output functions.
+// Used for colour conversion and shading lookup tables, built on the interpreter thread (type 4 owns scratch).
+struct PdfFn {
+    int type = 2, nin = 1, nout = 1;
+    double dom[16] = {0, 1}, rng[32] = {};
+    bool has_rng = false;
+    std::vector<double> c0, c1;  // type 2
+    double N = 1;
+    std::vector<std::unique_ptr<PdfFn>> subs;  // type 3 (stitched) / -1 (array of 1-output functions)
+    std::vector<double> bounds, enc;            // type 3
+    std::shared_ptr<Type4> t4;                  // type 4
+    std::unique_ptr<Type4::Scratch> t4s;
+    std::vector<double> t4in, t4out;
+    std::vector<int> size;                      // type 0
+    std::vector<double> samples, encode, decode;
+
+    void eval(const double *in, double *out) {
+        double x[8];
+        for (int i = 0; i < nin && i < 8; i++) {
+            double v = std::isfinite(in[i]) ? in[i] : dom[2 * i];
+            x[i] = std::clamp(v, std::fmin(dom[2 * i], dom[2 * i + 1]), std::fmax(dom[2 * i], dom[2 * i + 1]));
+        }
+        switch (type) {
+        case 2: {
+            double p = (x[0] == 0 && N < 0) ? 0 : std::pow(x[0], N);
+            for (int k = 0; k < nout; k++) {
+                double a = k < int(c0.size()) ? c0[size_t(k)] : 0, b = k < int(c1.size()) ? c1[size_t(k)] : 1;
+                out[k] = a + p * (b - a);
+            }
+            break;
+        }
+        case 3: {
+            size_t k = 0;
+            while (k < bounds.size() && x[0] >= bounds[k]) k++;
+            double lo = k == 0 ? dom[0] : bounds[k - 1], hi = k == bounds.size() ? dom[1] : bounds[k];
+            double e0 = enc[2 * k], e1 = enc[2 * k + 1];
+            double t = hi > lo ? e0 + (x[0] - lo) * (e1 - e0) / (hi - lo) : e0;
+            if (k < subs.size()) subs[k]->eval(&t, out);
+            break;
+        }
+        case 4: {
+            constexpr size_t L = Type4::LANES;
+            for (int i = 0; i < nin; i++) t4in[size_t(i) * L] = x[i];
+            t4->eval(t4in.data(), t4out.data(), 1, *t4s);
+            for (int k = 0; k < nout; k++) out[k] = t4out[size_t(k) * L];
+            break;
+        }
+        case 0: {
+            // Multilinear interpolation over the sample grid.
+            double e[8];
+            int i0[8];
+            double f[8];
+            for (int i = 0; i < nin; i++) {
+                double lo = dom[2 * i], hi = dom[2 * i + 1];
+                double v = hi != lo ? encode[size_t(2 * i)] + (x[i] - lo) * (encode[size_t(2 * i + 1)] - encode[size_t(2 * i)]) / (hi - lo)
+                                    : encode[size_t(2 * i)];
+                e[i] = std::clamp(v, 0.0, double(size[size_t(i)] - 1));
+                i0[i] = std::min(int(e[i]), size[size_t(i)] - 1);
+                f[i] = e[i] - i0[i];
+            }
+            for (int k = 0; k < nout; k++) out[k] = 0;
+            for (int corner = 0; corner < (1 << nin); corner++) {
+                double w = 1;
+                size_t idx = 0, stride = 1;
+                for (int i = 0; i < nin; i++) {
+                    int bit = (corner >> i) & 1;
+                    int c = std::min(i0[i] + bit, size[size_t(i)] - 1);
+                    w *= bit ? f[i] : 1 - f[i];
+                    idx += size_t(c) * stride;
+                    stride *= size_t(size[size_t(i)]);
+                }
+                if (w == 0) continue;
+                for (int k = 0; k < nout; k++) out[k] += w * samples[idx * size_t(nout) + size_t(k)];
+            }
+            for (int k = 0; k < nout; k++) out[k] = decode[size_t(2 * k)] + out[k] * (decode[size_t(2 * k + 1)] - decode[size_t(2 * k)]);
+            break;
+        }
+        case -1:
+            for (size_t k = 0; k < subs.size() && int(k) < nout; k++) subs[k]->eval(x, out + k);
+            return;
+        }
+        if (has_rng)
+            for (int k = 0; k < nout; k++)
+                out[k] = std::clamp(std::isfinite(out[k]) ? out[k] : rng[2 * k], rng[2 * k], rng[2 * k + 1]);
+    }
+};
+
+// A colour space beyond the device families: converts its components to RGB.
+struct ColorConv {
+    enum K { Device, Tint, Indexed, Lab } k = Device;
+    int nin = 1;
+    int dev_n = 3;                    // Device: 1, 3 or 4 components
+    std::unique_ptr<PdfFn> fn;        // Tint: tint transform
+    std::shared_ptr<ColorConv> base;  // Tint: alternate space; Indexed: base space
+    std::vector<u8> lut;              // Indexed palette
+    int hival = 0;
+    double wp[3] = {0.9505, 1, 1.089}, range[4] = {-100, 100, -100, 100};
+    double init[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // initial colour components
+
+    void rgb(const double *v, float out[3]) const {
+        switch (k) {
+        case Device: to_rgb(v, dev_n, out); return;
+        case Tint: {
+            double t[16] = {};
+            fn->eval(v, t);
+            if (base) base->rgb(t, out);
+            else to_rgb(t, std::clamp(fn->nout, 1, 4), out);
+            return;
+        }
+        case Indexed: {
+            int bn = base ? base->nin : 3;
+            int i = std::clamp(int(std::lround(std::isfinite(v[0]) ? v[0] : 0)), 0, hival);
+            double c[8] = {};
+            for (int j = 0; j < bn && j < 8; j++) {
+                size_t o = size_t(i) * size_t(bn) + size_t(j);
+                double b = o < lut.size() ? lut[o] / 255.0 : 0;
+                // Palette bytes map onto the base space's natural range (Lab: L 0..100, a/b over its Range).
+                if (base && base->k == Lab) b = j == 0 ? b * 100 : base->range[2 * (j - 1)] + b * (base->range[2 * (j - 1) + 1] - base->range[2 * (j - 1)]);
+                c[j] = b;
+            }
+            if (base) base->rgb(c, out);
+            else to_rgb(c, 3, out);
+            return;
+        }
+        case Lab: {
+            double L = std::clamp(v[0], 0.0, 100.0);
+            double a = std::clamp(v[1], range[0], range[1]), b = std::clamp(v[2], range[2], range[3]);
+            auto g = [](double x) { return x > 6.0 / 29 ? x * x * x : 108.0 / 841 * (x - 4.0 / 29); };
+            double M = (L + 16) / 116;
+            // XYZ relative to the white point, mapped onto D65 by scaling (von Kries on XYZ).
+            double X = 0.9505 * g(M + a / 500), Y = g(M), Z = 1.089 * g(M - b / 200);
+            double r = 3.2406 * X - 1.5372 * Y - 0.4986 * Z;
+            double gg = -0.9689 * X + 1.8758 * Y + 0.0415 * Z;
+            double bb = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
+            auto enc = [](double c) {
+                c = std::clamp(c, 0.0, 1.0);
+                return float(c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1 / 2.4) - 0.055);
+            };
+            out[0] = enc(r); out[1] = enc(gg); out[2] = enc(bb);
+            return;
+        }
+        }
+    }
+};
+
+// Result of resolving a colour space: component count, pattern flag and, for special spaces, a converter.
+struct CSInfo {
+    int n = 1;
+    bool pattern = false;
+    std::shared_ptr<ColorConv> conv;
+};
+
+
+// ------------------------------------------------------------------------------------------ nested clips
+// "Commit what leaves" (after centollo's nested.rs, with anacleto's shrinking live range): pages made of many
+// nested clips, each followed by an opaque fill covering the live region. Each of the 4×4 point samples of a
+// pixel keeps one live interval per sample row; a sample takes the colour of the last fill before the clip
+// that removes it. Exact for point sampling and linear in the clip rows. The page runs speculatively: any
+// operation outside the model aborts and the page is drawn normally.
+struct NestedClips {
+    static constexpr int S = 4;  // samples per pixel per axis
+    int W, H, R;                 // canvas, sample rows
+    std::vector<i32> a, b;       // live sample interval per sample row: [a, b)
+    float col[3] = {1, 1, 1};    // colour of the last fill
+    std::vector<float> sum;      // per pixel colour sum of committed samples
+    bool any_clip = false;
+    // Sample rows are independent through the whole clip/fill sequence: clips and colours are logged and
+    // replayed in bands of whole pixel rows, in parallel. Each band runs the same per-row steps in the same
+    // order as one serial pass (bit-identical). Model violations are found at replay; the run then aborts.
+    struct Edge { Pt A, B; };  // A.y < B.y
+    struct Ev {
+        bool is_col;
+        float c[3];
+        Polys p;
+        std::vector<Edge> edges;  // binned by band (in edge order within a band), filled at replay
+        std::vector<u32> off;     // NB + 1
+    };
+    std::vector<Ev> log;
+    size_t log_pts = 0;
+    float col_replay[3] = {1, 1, 1};  // colour when the log starts
+    int NB;
+    std::vector<int> blo, bhi;  // per band: live sample rows [lo, hi)
+    std::atomic<bool> bad{false};
+    std::vector<u16> row_band;  // band of each pixel row
+    Rect bound;  // superset of the live samples (device pixels): canvas ∩ clip boxes grown by half a sample
+
+    NestedClips(int w, int h) : W(w), H(h), R(h * S), a(size_t(R), 0), b(size_t(R), w * S),
+                                 sum(size_t(w) * size_t(h) * 3, 0.f), bound{0, 0, double(w), double(h)} {
+        NB = std::max(1, std::min(h, 64));
+        blo.resize(size_t(NB));
+        bhi.resize(size_t(NB));
+        for (int k = 0; k < NB; k++) { blo[size_t(k)] = band_r0(k); bhi[size_t(k)] = band_r0(k + 1); }
+        row_band.resize(size_t(h));  // built here: bin() runs on several threads
+        for (int k = 0; k < NB; k++)
+            for (int y = band_r0(k) / S; y < band_r0(k + 1) / S; y++) row_band[size_t(y)] = u16(k);
+    }
+    int band_r0(int k) const { return int(i64(H) * k / NB) * S; }
+
+    void commit(int r, i32 x0, i32 x1, const float c[3]) {
+        if (x1 <= x0) return;
+        float *row = sum.data() + size_t(r / S) * size_t(W) * 3;
+        for (i32 x = x0; x < x1; x++) {
+            float *p = row + size_t(x / S) * 3;
+            p[0] += c[0]; p[1] += c[1]; p[2] += c[2];
+        }
+    }
+    void set_col(const float c[3]) {
+        std::copy(c, c + 3, col);
+        log.push_back(Ev{true, {c[0], c[1], c[2]}, {}, {}, {}});
+    }
+    // Returns false once the clip sequence is known to be outside the model.
+    bool clip(const Polys &poly) {
+        any_clip = true;
+        const double m = 0.5 / S;
+        bound = bound.intersect(Rect{poly.bbox.x0 - m, poly.bbox.y0 - m, poly.bbox.x1 + m, poly.bbox.y1 + m});
+        if (!(std::isfinite(poly.bbox.y0) && std::isfinite(poly.bbox.y1))) bound = Rect::none();
+        log.push_back(Ev{false, {}, poly, {}, {}});
+        log_pts += poly.pts.size();
+        if (log_pts > (size_t(1) << 20)) replay();
+        return !bad;
+    }
+    // One band's sample rows through one clip (the serial algorithm restricted to [lo, hi) of the band).
+    void clip_band(const Ev &ev, int k, int &lo, int &hi, const float c[3], std::vector<double> &xs, std::vector<u8> &nx) {
+        const Polys &poly = ev.p;
+        double ymin = poly.bbox.y0, ymax = poly.bbox.y1;
+        int r0 = std::max(lo, int(std::ceil(ymin * S - 0.5))), r1 = std::min(hi, int(std::floor(ymax * S - 0.5)) + 1);
+        if (!(std::isfinite(ymin) && std::isfinite(ymax)) || r1 <= r0) { r0 = r1 = lo; }
+        for (int r = lo; r < r0; r++) commit(r, a[size_t(r)], b[size_t(r)], c), b[size_t(r)] = a[size_t(r)];
+        for (int r = std::max(r1, lo); r < hi; r++) commit(r, a[size_t(r)], b[size_t(r)], c), b[size_t(r)] = a[size_t(r)];
+        if (r1 <= r0) { lo = hi = 0; return; }
+        int n = r1 - r0;
+        if (nx.size() < size_t(n)) { nx.resize(size_t(n)); xs.resize(size_t(n) * 2); }
+        std::fill_n(nx.begin(), n, u8(0));
+        for (u32 ei = ev.off[size_t(k)]; ei < ev.off[size_t(k) + 1]; ei++) {
+            const Pt A = ev.edges[ei].A, B = ev.edges[ei].B;
+            int ra = std::max(r0, int(std::ceil(A.y * S - 0.5))), rb = std::min(r1, int(std::ceil(B.y * S - 0.5)));
+            if (ra >= rb) continue;
+            double inv = (B.x - A.x) / (B.y - A.y);
+            for (int r = ra; r < rb; r++) {
+                double yc = (r + 0.5) / S;
+                u8 &kk = nx[size_t(r - r0)];
+                if (kk >= 2) { bad = true; return; }
+                xs[size_t(r - r0) * 2 + kk++] = A.x + (yc - A.y) * inv;
+            }
+        }
+        int nlo = r1, nhi = r0;
+        for (int r = r0; r < r1; r++) {
+            u8 k = nx[size_t(r - r0)];
+            i32 c0 = 0, c1 = 0;
+            if (k == 2) {
+                double v0 = xs[size_t(r - r0) * 2], v1 = xs[size_t(r - r0) * 2 + 1];
+                double x0 = std::fmin(v0, v1), x1 = std::fmax(v0, v1);
+                c0 = i32(std::clamp(std::ceil(x0 * S - 0.5), -1.0, double(W * S)));
+                c1 = i32(std::clamp(std::ceil(x1 * S - 0.5), -1.0, double(W * S)));
+            } else if (k) { bad = true; return; }
+            i32 &A = a[size_t(r)], &B = b[size_t(r)];
+            i32 na = std::max(A, c0), nb = std::min(B, c1);
+            if (nb <= na) { commit(r, A, B, c); A = B = 0; continue; }
+            commit(r, A, na, c);
+            commit(r, nb, B, c);
+            A = na; B = nb;
+            nlo = std::min(nlo, r);
+            nhi = std::max(nhi, r + 1);
+        }
+        for (int r = r0; r < r1; r++) if (r < nlo || r >= nhi) a[size_t(r)] = b[size_t(r)] = 0;
+        lo = nlo; hi = std::max(nlo, nhi);
+    }
+    // Bins a clip's edges by the bands their sample rows touch (edge order kept within a band).
+    void bin(Ev &ev) {
+        std::vector<u32> cnt(size_t(NB) + 1, 0);
+        auto range = [&](const Pt &A, const Pt &B, int *ka, int *kb) {
+            int ra = std::max(0, int(std::ceil(A.y * S - 0.5))), rb = std::min(R, int(std::ceil(B.y * S - 0.5)));
+            if (!(std::isfinite(A.y) && std::isfinite(B.y)) || ra >= rb) return false;
+            *ka = row_band[size_t(ra / S)];
+            *kb = row_band[size_t((rb - 1) / S)];
+            return true;
+        };
+        auto each = [&](auto &&f) {
+            for (size_t sp = 0; sp < ev.p.subpaths(); sp++) {
+                auto pts = ev.p.sub(sp);
+                for (size_t i = 0; i < pts.size(); i++) {
+                    Pt A = pts[i], B = pts[(i + 1) % pts.size()];
+                    if (A.y == B.y) continue;
+                    if (A.y > B.y) std::swap(A, B);
+                    int ka, kb;
+                    if (range(A, B, &ka, &kb)) f(A, B, ka, kb);
+                }
+            }
+        };
+        each([&](const Pt &, const Pt &, int ka, int kb) { for (int k = ka; k <= kb; k++) cnt[size_t(k) + 1]++; });
+        for (int k = 0; k < NB; k++) cnt[size_t(k) + 1] += cnt[size_t(k)];
+        ev.off = cnt;
+        ev.edges.resize(cnt[size_t(NB)]);
+        each([&](const Pt &A, const Pt &B, int ka, int kb) { for (int k = ka; k <= kb; k++) ev.edges[cnt[size_t(k)]++] = Edge{A, B}; });
+    }
+    void replay() {
+        if (log.empty()) return;
+        {
+            std::atomic<size_t> ne{0};
+            int nt = std::max(1, int(cpu_count()));
+            Pool::get().parallel_for(nt, [&](int) {
+                for (size_t e; (e = ne.fetch_add(64)) < log.size();)
+                    for (size_t j = e; j < std::min(log.size(), e + 64); j++)
+                        if (!log[j].is_col) bin(log[j]);
+            });
+        }
+        auto band = [&](int k) {
+            float c[3] = {col_replay[0], col_replay[1], col_replay[2]};
+            std::vector<double> xs;
+            std::vector<u8> nx;
+            int &lo = blo[size_t(k)], &hi = bhi[size_t(k)];
+            for (const Ev &e : log) {
+                if (bad) return;
+                if (e.is_col) { std::copy(e.c, e.c + 3, c); continue; }
+                clip_band(e, k, lo, hi, c, xs, nx);
+            }
+        };
+        std::atomic<int> next{0};
+        int nt = std::max(1, std::min(NB, int(cpu_count())));
+        Pool::get().parallel_for(nt, [&](int) {
+            for (int k; (k = next.fetch_add(1)) < NB;) band(k);
+        });
+        log.clear();
+        log_pts = 0;
+        std::copy(col, col + 3, col_replay);
+    }
+    // Superset of the live samples' bounds, without replaying (for the cover test of fills).
+    Rect live_bound() const { return bound; }
+    // Exact live sample bounds in device pixels.
+    Rect live() {
+        replay();
+        Rect r = Rect::none();
+        for (int k = 0; k < NB; k++)
+            for (int y = blo[size_t(k)]; y < bhi[size_t(k)]; y++)
+                if (b[size_t(y)] > a[size_t(y)]) {
+                    r.add({double(a[size_t(y)]) / S, double(y) / S});
+                    r.add({double(b[size_t(y)]) / S, double(y + 1) / S});
+                }
+        bound = r.empty() ? Rect::none() : r;  // live samples only shrink
+        return r;
+    }
+    bool finish(Canvas &cv) {
+        replay();
+        if (bad) return false;
+        for (int k = 0; k < NB; k++)
+            for (int r = blo[size_t(k)]; r < bhi[size_t(k)]; r++) commit(r, a[size_t(r)], b[size_t(r)], col);
+        std::vector<u8> valid(size_t(W) * size_t(H), 1);
+        for (float &v : sum) v /= float(S * S);
+        cv.paint_image(0, 0, W, H, sum.data(), valid.data(), nullptr);
+        return true;
+    }
+};
+
+struct Tile {
+    Mat to_tile;     // pattern space → tile raster pixels
+    Mat dev_to_pat;  // device → pattern space
+    double xstep = 0, ystep = 0, bx0 = 0, by0 = 0, res = 0;
+    int w = 0, h = 0;
+    std::vector<float> rgba;  // premultiplied
+};
+
+struct PatternCtx {
+    std::unordered_map<u64, std::array<float, 4>> avg;  // pattern stream → average premultiplied colour
+    std::unordered_map<u64, std::shared_ptr<Tile>> tiles;
+    std::unordered_map<u64, std::array<float, 4>> form_avg;  // form stream → average premultiplied colour
+    struct FormTex { int S; std::vector<float> rgba; };       // premultiplied, S×S, row 0 at the BBox top
+    std::unordered_map<u64, std::shared_ptr<FormTex>> form_tex;
+    std::unordered_set<u64> active;  // patterns being rendered (cycle guard)
+    u64 pixels = 0;                  // tile pixels rendered (budget)
+    int depth = 0;
+    // Point-sampled coloured tiling patterns (see Interp::samp_compile): a cell recorded as opaque fills in
+    // pattern space, each a solid colour or another such pattern.
+    struct SampOp {
+        Polys p;
+        bool eo = false, rect = false;
+        float col[3] = {0, 0, 0};
+        int child = -1;
+        std::vector<Rect> sub_bb;  // per subpath: a point outside one gets no winding from it
+        bool rectset = false;      // the op's area is exactly the union of `rects` (half-open)
+        std::vector<Rect> rects;
+    };
+    struct SampNode {
+        double bx0 = 0, by0 = 0, xs = 1, ys = 1;
+        Mat inv;              // parent pattern space → this pattern's space (inverse of its /Matrix)
+        double inv_ex = 1;    // a length in the parent's units, in this pattern's units
+        std::vector<SampOp> ops;
+        std::array<float, 4> avg{0, 0, 0, 0};  // premultiplied mean of one cell
+        int state = 0;        // 0 mean not computed, 1 computing, 2 done
+    };
+    std::unordered_map<u64, int> samp_idx;  // pattern stream → node (-1: outside the model)
+    std::vector<SampNode> samp;
+};
+
+// Winding test of one point against flattened subpaths (each implicitly closed). `sub_bb`, when given, holds
+// each subpath's bounding box: subpaths whose box misses the point are skipped (they add no winding).
+static bool poly_inside(const Polys &p, double x, double y, bool eo, const std::vector<Rect> *sub_bb = nullptr) {
+    int wn = 0;
+    for (size_t s = 0; s < p.starts.size(); s++) {
+        if (sub_bb) {
+            const Rect &r = (*sub_bb)[s];
+            if (x < r.x0 || x > r.x1 || y < r.y0 || y > r.y1) continue;
+        }
+        size_t a = p.starts[s], b = s + 1 < p.starts.size() ? p.starts[s + 1] : p.pts.size();
+        for (size_t i = a; i < b; i++) {
+            const Pt p0 = p.pts[i], p1 = p.pts[i + 1 < b ? i + 1 : a];
+            double cr = (p1.x - p0.x) * (y - p0.y) - (x - p0.x) * (p1.y - p0.y);
+            if (p0.y <= y) {
+                if (p1.y > y && cr > 0) wn++;
+            } else if (p1.y <= y && cr < 0) wn--;
+        }
+    }
+    return eo ? (wn & 1) != 0 : wn != 0;
+}
+
+class Interp {
+public:
+    ~Interp() {
+        dump_prof();
+        if (trace_glyphs_ && ft_n_) fprintf(stderr, "flush_text: %llu rasterisations, %llu points, %.0fM cycles\n", (unsigned long long)ft_n_, (unsigned long long)ft_pts_, double(ft_cyc_) / 1e6);
+    }
+    Interp(Document &d, Canvas &cv, PatternCtx *pc = nullptr, Mat pat_base = {})
+        : doc_(d), st_(d.store()), cv_(cv), pc_(pc ? pc : &own_pc_), pat_base_(pat_base) {}
+
+    // Runs a pattern cell's content (`ctm` maps pattern space to this canvas).
+    Result<bool> run_tile(Bytes content, const Obj &res, const Mat &ctm, double bbox[4],
+                          std::shared_ptr<SpanMask> clip0 = nullptr, const GState *base = nullptr) {
+        GState g = base ? *base : GState{};
+        g.ctm = ctm;
+        g.clip = std::move(clip0);
+        gs_.push_back(g);
+        path_.clear();
+        path_.move({bbox[0], bbox[1]});
+        path_.line({bbox[2], bbox[1]});
+        path_.line({bbox[2], bbox[3]});
+        path_.line({bbox[0], bbox[3]});
+        path_.close();
+        pending_clip_ = 0;
+        end_path();
+        auto r = run(content, res, 1);
+        flush_text();
+        return r;
+    }
+
+
+    // Pages with a large plain-Flate content stream: all parts are laid out in one anonymous mapping (huge
+    // pages, untouched pages cost nothing), big parts inflated in parallel straight to their place.
+    struct MapFree {
+        size_t n = 0;
+        void operator()(u8 *p) const { if (p) munmap(p, n); }
+    };
+    std::unique_ptr<u8, MapFree> big_{nullptr, MapFree{}};
+    bool big_raw(const Obj &s, Bytes *raw, u64 min_len = u64(16) << 20) {
+        auto sp = doc_.filter_specs(s);
+        if (!sp || sp->size() != 1 || (*sp)[0].name != st_.intern("FlateDecode") || (*sp)[0].predictor > 1) return false;
+        const StreamInfo &si = st_.stream(s);
+        Bytes f = doc_.file();
+        if (si.offset >= f.n || si.length < min_len) return false;
+        *raw = f.sub(size_t(si.offset), size_t(std::min<u64>(si.length, f.n - si.offset)));
+        return true;
+    }
+    // A large plain-Flate stream decoded by the parallel inflater into its own mapping (no zero fill, no copy).
+    struct BigBuf {
+        std::unique_ptr<u8, MapFree> mem{nullptr, MapFree{}};
+        Bytes b;
+    };
+    std::optional<BigBuf> big_stream(const Obj &so, u64 min_len) {
+        Bytes raw;
+        if (getenv("PARROCHA_NOPINFLATE") || !big_raw(so, &raw, min_len)) return std::nullopt;
+        size_t cap = std::min(raw.n * 64 + 1, size_t(48) << 30);
+        void *mp = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | PARROCHA_MAP_NORESERVE, -1, 0);
+        if (mp == MAP_FAILED) return std::nullopt;
+        #ifdef MADV_HUGEPAGE
+        madvise(mp, cap, MADV_HUGEPAGE);
+        #endif
+        BigBuf bb;
+        bb.mem = std::unique_ptr<u8, MapFree>(static_cast<u8 *>(mp), MapFree{cap});
+        u8 *B = bb.mem.get();
+        std::atomic<u64> hi{0};
+        std::atomic<bool> over{false};
+        auto deliver = [&](u64 pos, const u8 *p, size_t n) {
+            if (pos + n > cap) { over = true; return; }
+            std::memcpy(B + pos, p, n);
+            u64 e = pos + n, h = hi.load();
+            while (e > h && !hi.compare_exchange_weak(h, e)) {}
+        };
+        unsigned nt = std::max(1u, std::min(64u, cpu_count()));
+        if (!inflate_parallel(raw, nt, deliver, nullptr, true) || over) return std::nullopt;
+        bb.b = Bytes{B, size_t(hi.load())};
+        return bb;
+    }
+    // Deferred painting. For big page content the interpreter hands plain paints (normal-blend fills, strokes,
+    // text batches, dust glyphs, hairlines) to one painter thread, which runs them in order; anything else that
+    // touches the canvas first waits for the painter to drain (sync_canvas). Paint jobs read no graphics state.
+    // Display-list batches: flat arrays, recycled, so a fill costs a few appends (no allocation).
+    struct DustRow { int y; u8 ns; Span sp[2]; float col[3]; float a; };
+    struct GDustRec { double x0, y0, b, inv; };
+    struct PCmd {
+        enum Kind : u8 { Fill, PathFill, Dust, GDust, Fn } kind;
+        Mat m;  // PathFill: user space to device
+        u8 rule = 0;
+        float col[3] = {0, 0, 0};
+        float alpha = 1;
+        u32 clip = 0, a = 0, n = 0, s0 = 0, ns = 0;
+        Rect bbox;
+    };
+    struct PBatch {
+        std::vector<PCmd> cmds;
+        std::vector<Pt> pts;
+        std::vector<u32> starts;
+        std::vector<std::shared_ptr<SpanMask>> clips;
+        std::vector<DustRow> dust;
+        std::vector<std::function<void()>> fns;
+        std::vector<Verb> verbs;
+        std::vector<GDustRec> gdust;
+        void clear() { cmds.clear(); pts.clear(); starts.clear(); clips.clear(); dust.clear(); fns.clear(); verbs.clear(); gdust.clear(); }
+        bool full() const { return cmds.size() >= 4096 || pts.size() >= (size_t(1) << 18) || dust.size() >= 16384 || gdust.size() >= 32768; }
+    };
+    struct Painter {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<std::unique_ptr<PBatch>> q;  // FIFO (front = oldest)
+        size_t head = 0;
+        std::vector<std::unique_ptr<PBatch>> spare;
+        bool busy = false, stop = false;
+    };
+    std::unique_ptr<Painter> painter_;
+    std::unique_ptr<PBatch> pb_;
+    u32 clip_index(const std::shared_ptr<SpanMask> &c) {
+        if (pb_->clips.empty() || pb_->clips.back() != c) pb_->clips.push_back(c);
+        return u32(pb_->clips.size() - 1);
+    }
+    void defer_fill(const Polys &p, Rule rule, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+        PCmd c;
+        c.kind = PCmd::Fill;
+        c.rule = u8(rule);
+        std::copy(col, col + 3, c.col);
+        c.alpha = alpha;
+        c.clip = clip_index(clip);
+        c.a = u32(pb_->pts.size());
+        c.n = u32(p.pts.size());
+        c.s0 = u32(pb_->starts.size());
+        c.ns = u32(p.starts.size());
+        c.bbox = p.bbox;
+        pb_->pts.insert(pb_->pts.end(), p.pts.begin(), p.pts.end());
+        pb_->starts.insert(pb_->starts.end(), p.starts.begin(), p.starts.end());
+        pb_->cmds.push_back(c);
+        if (pb_->full()) push_batch();
+    }
+    // A fill whose flattening also runs on the painter.
+    void defer_path_fill(const Path &p, const Mat &m, Rule rule, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+        PCmd c;
+        c.kind = PCmd::PathFill;
+        c.m = m;
+        c.rule = u8(rule);
+        std::copy(col, col + 3, c.col);
+        c.alpha = alpha;
+        c.clip = clip_index(clip);
+        c.a = u32(pb_->pts.size());
+        c.n = u32(p.pts.size());
+        c.s0 = u32(pb_->verbs.size());
+        c.ns = u32(p.verbs.size());
+        pb_->pts.insert(pb_->pts.end(), p.pts.begin(), p.pts.end());
+        pb_->verbs.insert(pb_->verbs.end(), p.verbs.begin(), p.verbs.end());
+        pb_->cmds.push_back(c);
+        if (pb_->full()) push_batch();
+    }
+    void defer_gdust(const GDustRec &r, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+        PCmd *c = pb_->cmds.empty() ? nullptr : &pb_->cmds.back();
+        if (!c || c->kind != PCmd::GDust || c->alpha != alpha || c->col[0] != col[0] || c->col[1] != col[1] || c->col[2] != col[2] ||
+            pb_->clips[c->clip] != clip) {
+            PCmd n;
+            n.kind = PCmd::GDust;
+            std::copy(col, col + 3, n.col);
+            n.alpha = alpha;
+            n.clip = clip_index(clip);
+            n.a = u32(pb_->gdust.size());
+            pb_->cmds.push_back(n);
+            c = &pb_->cmds.back();
+        }
+        pb_->gdust.push_back(r);
+        c->n++;
+        if (pb_->full()) push_batch();
+    }
+    void defer_dust_row(const DustRow &r) {
+        if (pb_->cmds.empty() || pb_->cmds.back().kind != PCmd::Dust) {
+            PCmd c;
+            c.kind = PCmd::Dust;
+            c.a = u32(pb_->dust.size());
+            pb_->cmds.push_back(c);
+        }
+        pb_->dust.push_back(r);
+        pb_->cmds.back().n++;
+        if (pb_->full()) push_batch();
+    }
+    void defer(std::function<void()> fn) {
+        PCmd c;
+        c.kind = PCmd::Fn;
+        c.a = u32(pb_->fns.size());
+        pb_->fns.push_back(std::move(fn));
+        pb_->cmds.push_back(c);
+        if (pb_->full()) push_batch();
+    }
+    void push_batch() {
+        if (pb_->cmds.empty()) return;
+        Painter &P = *painter_;
+        std::unique_ptr<PBatch> next;
+        {
+            std::unique_lock<std::mutex> lk(P.mu);
+            // Bounded queue: a slow painter holds the interpreter back rather than piling up batches.
+            P.cv.wait(lk, [&] { return P.q.size() - P.head < 8; });
+            P.q.push_back(std::move(pb_));
+            if (!P.spare.empty()) { next = std::move(P.spare.back()); P.spare.pop_back(); }
+        }
+        P.cv.notify_all();
+        pb_ = next ? std::move(next) : std::make_unique<PBatch>();
+    }
+    void sync_canvas() {
+        if (!painter_) return;
+        push_batch();
+        Painter &P = *painter_;
+        std::unique_lock<std::mutex> lk(P.mu);
+        P.cv.wait(lk, [&] { return P.head == P.q.size() && !P.busy; });
+    }
+    void replay(PBatch &b, Polys &tmp, Path &tpath) {
+        for (const PCmd &c : b.cmds) {
+            switch (c.kind) {
+            case PCmd::Fill:
+                tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                tmp.starts.assign(b.starts.begin() + c.s0, b.starts.begin() + c.s0 + c.ns);
+                tmp.bbox = c.bbox;
+                paint_polys_at(tmp, Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
+                break;
+            case PCmd::PathFill:
+                tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
+                tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                flatten(tpath, c.m, tol(), tmp);
+                paint_polys_at(tmp, Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
+                break;
+            case PCmd::GDust: {
+                const SpanMask *clip = b.clips[c.clip].get();
+                for (u32 k = 0; k < c.n; k++) {
+                    const GDustRec &r = b.gdust[c.a + k];
+                    dust_cover(cv_, clip, r.x0, r.y0, r.b, r.inv, c.col, c.alpha);
+                }
+                break;
+            }
+            case PCmd::Dust:
+                for (u32 k = 0; k < c.n; k++) {
+                    const DustRow &r = b.dust[c.a + k];
+                    cv_.paint_spans(r.y, std::span<const Span>(r.sp, r.ns), r.col, r.a);
+                }
+                break;
+            case PCmd::Fn: b.fns[c.a](); break;
+            }
+        }
+    }
+    void start_painter() {
+        painter_ = std::make_unique<Painter>();
+        pb_ = std::make_unique<PBatch>();
+        Painter *P = painter_.get();
+        P->th = std::thread([this, P] {
+            Polys tmp;
+            Path tpath;
+            for (;;) {
+                std::unique_ptr<PBatch> b;
+                {
+                    std::unique_lock<std::mutex> lk(P->mu);
+                    P->cv.wait(lk, [&] { return P->stop || P->head < P->q.size(); });
+                    if (P->head == P->q.size()) return;  // stop and drained
+                    b = std::move(P->q[P->head++]);
+                    if (P->head == P->q.size()) { P->q.clear(); P->head = 0; }
+                    P->busy = true;
+                }
+                P->cv.notify_all();
+                replay(*b, tmp, tpath);
+                b->clear();
+                {
+                    std::lock_guard<std::mutex> lk(P->mu);
+                    P->spare.push_back(std::move(b));
+                    P->busy = false;
+                }
+                P->cv.notify_all();
+            }
+        });
+    }
+    void stop_painter() {
+        if (!painter_) return;
+        sync_canvas();
+        {
+            std::lock_guard<std::mutex> lk(painter_->mu);
+            painter_->stop = true;
+        }
+        painter_->cv.notify_all();
+        painter_->th.join();
+        painter_.reset();
+        pb_.reset();
+    }
+
+    // Content that is still being inflated while it is interpreted. The inflater (a background thread) publishes
+    // the contiguous prefix it has written; run() waits when it gets within MARGIN of it and returns the pages it
+    // has consumed. Interpreting a 550 MB page no longer waits for the whole inflate, nor holds all of it.
+    struct Feed {
+        std::mutex mu;
+        std::condition_variable cv;
+        u64 avail = 0;      // bytes [0, avail) are final
+        bool done = false;
+        u64 final_n = 0;
+        std::map<u64, u64> pend;  // delivered ranges past `avail`
+        std::thread th;
+        const u8 *buf = nullptr;
+        u64 released = 0;   // pages below this were given back
+        u64 consumed = 0;   // run()'s position, refreshed every few MB (for the inflater's backpressure)
+        bool cancel = false;
+        u64 seen = 0;       // run()'s cached copy of avail (UINT64_MAX once done)
+        void publish(u64 lo, u64 hi) {  // caller holds mu
+            if (lo > avail) { pend[lo] = std::max(pend[lo], hi); return; }
+            avail = std::max(avail, hi);
+            for (auto it = pend.begin(); it != pend.end() && it->first <= avail; it = pend.erase(it)) avail = std::max(avail, it->second);
+            cv.notify_all();
+        }
+        void finish(u64 n) {
+            std::lock_guard<std::mutex> lk(mu);
+            done = true;
+            final_n = n;
+            avail = n;
+            cv.notify_all();
+        }
+    };
+    std::unique_ptr<Feed> feed_;
+    static constexpr u64 FEED_MARGIN = u64(4) << 20;  // longest token assumed to arrive whole (BI waits for all)
+    // Called by run() before each token of the fed content; cheap unless near the frontier.
+    void feed_wait(Lexer &lx, bool all) {
+        Feed &f = *feed_;
+        const u64 p = lx.pos();
+        if (!all && p + FEED_MARGIN <= f.seen && p < f.released + (u64(16) << 20)) return;
+        if (all || p + FEED_MARGIN > f.seen) {
+            std::unique_lock<std::mutex> lk(f.mu);
+            f.cv.wait(lk, [&] { return f.done || (!all && p + FEED_MARGIN <= f.avail); });
+            if (f.done) { f.seen = UINT64_MAX; lx.set_end(size_t(f.final_n)); }
+            else f.seen = f.avail;
+        }
+        feed_release(p);
+    }
+    // Gives back what is behind position p (keeps 1 MB: operand tokens point a little way back) and tells the
+    // inflater how far run() has got.
+    void feed_release(u64 p) {
+        Feed &f = *feed_;
+        if (p > f.released + (u64(16) << 20)) {
+            {
+                std::lock_guard<std::mutex> lk(f.mu);
+                f.consumed = p;
+            }
+            f.cv.notify_all();
+            const u64 pg = page_size(), upto = (p - (u64(1) << 20)) & ~(pg - 1), from = (f.released + pg - 1) & ~(pg - 1);
+            if (upto > from) discard(const_cast<u8 *>(f.buf) + from, size_t(upto - from));
+            f.released = upto;
+        }
+    }
+    void feed_join() {
+        if (!feed_ || !feed_->th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(feed_->mu);
+            feed_->cancel = true;  // run() is over: let the inflater finish without waiting for it
+        }
+        feed_->cv.notify_all();
+        feed_->th.join();
+    }
+    // Streaming variant of big_content: returns at once with *out spanning the whole reservation; run() must be
+    // given exactly that Bytes. False (nothing started) when no part is big.
+    bool big_content_stream(const std::vector<Obj> &parts, Bytes *out) {
+        if (getenv("PARROCHA_NOPINFLATE") || getenv("PARROCHA_NOSTREAM")) return false;
+        size_t cap = 0;
+        bool any = false;
+        std::vector<Bytes> raws(parts.size());
+        std::vector<std::vector<u8>> small(parts.size());
+        std::vector<char> is_stream(parts.size(), 0);
+        for (size_t i = 0; i < parts.size(); i++) {
+            if (!parts[i].is(Kind::Stream)) continue;
+            is_stream[i] = 1;
+            if (big_raw(parts[i], &raws[i])) { any = true; cap += raws[i].n * 64 + 1; }
+        }
+        if (!any) return false;
+        // Small parts are decoded here, on this thread (the document is not thread-safe).
+        for (size_t i = 0; i < parts.size(); i++)
+            if (is_stream[i] && !raws[i].n) {
+                auto bytes = doc_.stream_data(parts[i]);
+                if (bytes) small[i] = std::move(*bytes);
+                cap += small[i].size() + 1;
+            }
+        cap = std::min(cap, size_t(48) << 30);
+        void *mp = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | PARROCHA_MAP_NORESERVE, -1, 0);
+        if (mp == MAP_FAILED) return false;
+        #ifdef MADV_HUGEPAGE
+        madvise(mp, cap, MADV_HUGEPAGE);
+        #endif
+        big_ = std::unique_ptr<u8, MapFree>(static_cast<u8 *>(mp), MapFree{cap});
+        feed_ = std::make_unique<Feed>();
+        Feed *fd = feed_.get();
+        fd->buf = big_.get();
+        const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+        fd->th = std::thread([fd, cap, tr, raws = std::move(raws), small = std::move(small), is_stream] {
+            u8 *B = const_cast<u8 *>(fd->buf);
+            size_t base = 0;
+            // A few threads outrun the interpreter; more would only park decoded zones in memory.
+            unsigned nt = std::max(2u, std::min<unsigned>(getenv("PARROCHA_STREAM_THREADS") ? unsigned(atoi(getenv("PARROCHA_STREAM_THREADS"))) : 6u, cpu_count()));
+            const u64 WINDOW = u64(64) << 20;
+            std::function<void()> pace = [fd] {
+                std::unique_lock<std::mutex> lk(fd->mu);
+                fd->cv.wait(lk, [&] { return fd->cancel || fd->avail < fd->consumed + WINDOW; });
+            };
+            for (size_t i = 0; i < raws.size(); i++) {
+                if (!is_stream[i]) continue;
+                if (raws[i].n) {
+                    std::atomic<u64> hi{0};
+                    std::atomic<bool> over{false};
+                    const size_t room = cap - base - 1;
+                    auto deliver = [&](u64 pos, const u8 *p, size_t n) {
+                        if (pos + n > room) { over = true; return; }
+                        std::memcpy(B + base + pos, p, n);
+                        u64 e = pos + n, h = hi.load();
+                        while (e > h && !hi.compare_exchange_weak(h, e)) {}
+                        std::lock_guard<std::mutex> lk(fd->mu);
+                        fd->publish(base + pos, base + e);
+                    };
+                    bool okp = inflate_parallel(raws[i], nt, deliver, nullptr, true, &pace, size_t(512) << 10);
+                    if (tr) fprintf(stderr, "streamed content part %zu: raw %zu, parallel %d, over %d, out %llu\n", i, raws[i].n, int(okp), int(over.load()), (unsigned long long)hi.load());
+                    if (!okp || over) {
+                        // Ranges already published are correct; the rest is not. Re-inflate sequentially over
+                        // the same place (identical bytes where it overlaps what run() may have read).
+                        u64 w = 0;
+                        const u64 room2 = cap - base - 1;
+                        std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) {
+                            n = size_t(std::min<u64>(n, room2 - w));
+                            std::memcpy(B + base + w, p, n);
+                            w += n;
+                        };
+                        (void)inflate(raws[i], room2, 0, &sink);
+                        hi = w;
+                    }
+                    base += size_t(hi.load());
+                } else {
+                    std::memcpy(B + base, small[i].data(), small[i].size());
+                    base += small[i].size();
+                }
+                B[base++] = '\n';
+                std::lock_guard<std::mutex> lk(fd->mu);
+                fd->publish(0, base);
+            }
+            fd->finish(base);
+        });
+        *out = Bytes{big_.get(), cap};
+        return true;
+    }
+    // Returns false (nothing changed) when no part is big or the layout did not fit.
+    bool big_content(const std::vector<Obj> &parts, Bytes *out) {
+        if (getenv("PARROCHA_NOPINFLATE")) return false;
+        const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+        size_t cap = 0;
+        bool any = false;
+        std::vector<Bytes> raws(parts.size());
+        for (size_t i = 0; i < parts.size(); i++) {
+            if (big_raw(parts[i], &raws[i])) { any = true; cap += raws[i].n * 64 + 1; }
+            else if (parts[i].is(Kind::Stream)) cap += size_t(st_.stream(parts[i]).length) * 64 + (size_t(1) << 20);
+        }
+        if (!any) return false;
+        cap = std::min(cap, size_t(48) << 30);
+        void *mp = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | PARROCHA_MAP_NORESERVE, -1, 0);
+        if (mp == MAP_FAILED) return false;
+        #ifdef MADV_HUGEPAGE
+        madvise(mp, cap, MADV_HUGEPAGE);
+        #endif
+        big_ = std::unique_ptr<u8, MapFree>(static_cast<u8 *>(mp), MapFree{cap});
+        u8 *B = big_.get();
+        size_t base = 0;
+        unsigned nt = std::max(1u, std::min(64u, cpu_count()));
+        for (size_t i = 0; i < parts.size(); i++) {
+            if (!parts[i].is(Kind::Stream)) continue;
+            if (raws[i].n) {
+                std::atomic<u64> hi{0};
+                std::atomic<bool> over{false};
+                const size_t room = cap - base - 1;
+                auto deliver = [&](u64 pos, const u8 *p, size_t n) {
+                    if (pos + n > room) { over = true; return; }
+                    std::memcpy(B + base + pos, p, n);
+                    u64 e = pos + n, h = hi.load();
+                    while (e > h && !hi.compare_exchange_weak(h, e)) {}
+                };
+                bool okp = inflate_parallel(raws[i], nt, deliver, nullptr, true);
+                if (tr) fprintf(stderr, "big content part %zu: raw %zu, parallel %d, over %d, out %llu\n", i, raws[i].n, int(okp), int(over.load()), (unsigned long long)hi.load());
+                if (!okp || over) { big_.reset(); return false; }
+                base += size_t(hi.load());
+            } else {
+                auto bytes = doc_.stream_data(parts[i]);
+                if (!bytes) continue;
+                if (base + bytes->size() + 1 > cap) { big_.reset(); return false; }
+                std::memcpy(B + base, bytes->data(), bytes->size());
+                base += bytes->size();
+            }
+            B[base++] = '\n';
+        }
+        *out = Bytes{B, base};
+        return true;
+    }
+
+    Result<bool> run_page(const PageInfo &pg, const Mat &base) {
+        pat_base_ = base;
+        GState g;
+        g.ctm = base;
+        gs_.push_back(g);
+        TRY(contents, doc_.get(pg.page, st_.intern("Contents")));
+        u64 cd0 = cycles();
+        std::vector<u8> data;
+        auto append = [&](const Obj &so) -> Result<bool> {
+            TRY(s, doc_.resolve(so));
+            if (!s.is(Kind::Stream)) return true;
+            auto bytes = doc_.stream_data(s);
+            if (!bytes) return true;  // a broken stream draws nothing; keep going
+            data.insert(data.end(), bytes->begin(), bytes->end());
+            data.push_back('\n');  // streams split at token boundaries (ISO 32000 7.8.2)
+            return true;
+        };
+        Bytes content{};
+        bool single_big = false;
+        {
+            std::vector<Obj> parts;
+            if (contents.is(Kind::Array)) {
+                for (const Obj &o : st_.array(contents)) {
+                    TRY(r, doc_.resolve(o));
+                    parts.push_back(r);
+                }
+            } else {
+                TRY(r, doc_.resolve(contents));
+                parts.push_back(r);
+            }
+            single_big = big_content_stream(parts, &content) || big_content(parts, &content);
+        }
+        if (!single_big) {
+            if (contents.is(Kind::Array)) {
+                std::vector<Obj> parts(st_.array(contents).begin(), st_.array(contents).end());
+                for (const Obj &o : parts) TRYV(append(o));
+            } else {
+                TRYV(append(contents));
+            }
+            content = Bytes{data.data(), data.size()};
+        }
+        TRY(res, doc_.resolve(pg.resources));
+        if (const char *dp = getenv("PARROCHA_DUMPCONTENT")) {
+            if (FILE *fo = fopen(dp, "wb")) {
+                size_t n = std::min<size_t>(content.n, 4000), mid = content.n / 2;
+                fwrite(content.p, 1, n, fo);
+                fputs("\n=====MIDDLE=====\n", fo);
+                fwrite(content.p + mid, 1, std::min<size_t>(content.n - mid, 3000), fo);
+                fclose(fo);
+            }
+        }
+        if (getenv("PARROCHA_LEXONLY")) {
+            u64 l0 = cycles(), n = 0;
+            Lexer lx(content);
+            for (Token t; (t = lx.next()).t != Tok::End;) n++;
+            fprintf(stderr, "lex only: %llu tokens, %.0fM cycles\n", (unsigned long long)n, double(cycles() - l0) / 1e6);
+            return true;
+        }
+        if (op_prof_) fprintf(stderr, "content: %zu bytes decoded in %.0fM cycles\n", content.n, double(cycles() - cd0) / 1e6);
+        auto r = run(content, res, 0);
+        feed_join();
+        flush_text();
+        return r;
+    }
+
+    // Speculative nested-clip run; true when it drew the page.
+    Result<bool> try_nested(const PageInfo &pg, const Mat &base) {
+        nested_ = std::make_unique<NestedClips>(cv_.w, cv_.h);
+        auto r = run_page(pg, base);
+        bool ok = r && !nested_abort_ && nested_->any_clip;
+        if (ok) ok = nested_->finish(cv_);
+        nested_.reset();
+        if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: %s\n", ok ? "used" : "aborted");
+        return ok;
+    }
+
+    RenderStats stats;
+
+private:
+    Document &doc_;
+    Store &st_;
+    Canvas &cv_;
+    std::vector<GState> gs_;
+    Path path_;
+    Mat tm_, tlm_;
+    std::unique_ptr<NestedClips> nested_;
+    bool nested_abort_ = false;
+    // Recording mode (pattern sampler): fills and strokes are stored in pattern space instead of painted.
+    struct RecOp { Polys p; bool eo = false; float col[3] = {0, 0, 0}; bool is_pat = false; Obj pat; };
+    std::vector<RecOp> *rec_ = nullptr;
+    bool rec_bad_ = false;
+    void rec_fill(bool eo) {
+        if (g().fa < 1.f || g().bm || (g().fill_pattern && g().fill_pat.is(Kind::Null))) { rec_bad_ = true; return; }
+        RecOp o;
+        flatten(path_, g().ctm, 0.01, o.p);
+        if (o.p.pts.empty()) return;
+        o.eo = eo;
+        std::copy(g().fill, g().fill + 3, o.col);
+        o.is_pat = g().fill_pattern;
+        o.pat = g().fill_pat;
+        rec_->push_back(std::move(o));
+    }
+    void rec_stroke() {
+        const StrokeStyle &ss = g().ss;
+        double ex = g().ctm.expansion();
+        if (g().sa < 1.f || g().bm || !ss.dash.empty() || !(ss.width > 0) || !(ex > 0) ||
+            (g().stroke_pattern && g().stroke_pat.is(Kind::Null))) { rec_bad_ = true; return; }
+        Polys user;
+        std::vector<bool> closed;
+        flatten(path_, Mat{}, 0.01 / ex, user, &closed);
+        RecOp o;
+        Stroker sk{o.p, g().ctm, ss.width / 2, 32, false};
+        for (size_t i = 0; i < user.subpaths(); i++) sk.polyline(user.sub(i), closed[i], ss);
+        if (o.p.pts.empty()) return;
+        std::copy(g().stroke, g().stroke + 3, o.col);
+        o.is_pat = g().stroke_pattern;
+        o.pat = g().stroke_pat;
+        rec_->push_back(std::move(o));
+    }
+
+    // A coloured tiling pattern whose cell is only opaque fills and strokes (solid colours or other such
+    // patterns), with /BBox equal to its step, compiled for point sampling: each sample descends through the
+    // nested patterns down to cells of about a pixel, below which a cell is its exact mean colour. Resampling
+    // tiles of tiles instead blurs a little at every level. Returns -1 when the pattern is outside the model.
+    int samp_compile(const Obj &pat, int depth = 0) {
+        if (!pat.is(Kind::Stream) || depth > 128) return -1;
+        u64 key = pat.u;
+        if (auto it = pc_->samp_idx.find(key); it != pc_->samp_idx.end()) return it->second;
+        pc_->samp_idx[key] = -1;  // provisional: a cycle stays outside the model
+        PatInfo pi;
+        auto okr = pattern_info(pat, pi);
+        if (!okr || !*okr) return -1;
+        const double eps = 1e-9 * std::max(pi.xstep, pi.ystep);
+        if (std::fabs(pi.bbox[2] - pi.bbox[0] - pi.xstep) > eps || std::fabs(pi.bbox[3] - pi.bbox[1] - pi.ystep) > eps) return -1;
+        Mat pm;
+        auto mo = doc_.get(pat, st_.intern("Matrix"));
+        if (mo && mo->is(Kind::Array) && mo->a == 6) {
+            auto a = st_.array(*mo);
+            for (int i = 0; i < 6; i++) if (!a[size_t(i)].is_num()) return -1;
+            pm = {a[0].num(), a[1].num(), a[2].num(), a[3].num(), a[4].num(), a[5].num()};
+        }
+        Mat inv;
+        if (!pm.invert(&inv) || !(pm.expansion() > 0)) return -1;
+        auto data = doc_.stream_data(pi.obj);
+        if (!data) return -1;
+        auto rr = doc_.resolve(pi.res);
+        if (!rr) return -1;
+        std::vector<RecOp> ops;
+        {
+            Interp sub(doc_, cv_, pc_, Mat{});
+            sub.rec_ = &ops;
+            sub.gs_.push_back(GState{});
+            auto r = sub.run(Bytes{data->data(), data->size()}, *rr, 1);
+            if (!r || sub.rec_bad_) return -1;
+        }
+        PatternCtx::SampNode n;
+        n.bx0 = pi.bbox[0];
+        n.by0 = pi.bbox[1];
+        n.xs = pi.xstep;
+        n.ys = pi.ystep;
+        n.inv = inv;
+        n.inv_ex = 1.0 / pm.expansion();
+        for (RecOp &o : ops) {
+            PatternCtx::SampOp so;
+            so.p = std::move(o.p);
+            so.eo = o.eo;
+            for (size_t sp = 0; sp < so.p.starts.size(); sp++) {
+                size_t a0 = so.p.starts[sp], b0 = sp + 1 < so.p.starts.size() ? so.p.starts[sp + 1] : so.p.pts.size();
+                Rect r = Rect::none();
+                for (size_t i = a0; i < b0; i++) r.add(so.p.pts[i]);
+                so.sub_bb.push_back(r);
+            }
+            // A union whose boundary runs along its vertex coordinates (a stroked rectangle: segment quads plus
+            // join triangles filling the square corners) is turned into rectangles: every cell of the grid of
+            // those coordinates must be wholly in or out (centre and four inset corners agree), else keep it.
+            if (so.p.subpaths() > 1 && so.p.pts.size() <= 256) {
+                std::vector<double> gx, gy;
+                for (const Pt &q : so.p.pts) { gx.push_back(q.x); gy.push_back(q.y); }
+                std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
+                std::sort(gy.begin(), gy.end()); gy.erase(std::unique(gy.begin(), gy.end()), gy.end());
+                if (gx.size() <= 64 && gy.size() <= 64) {
+                    bool ok = true;
+                    std::vector<Rect> rs;
+                    for (size_t j = 0; ok && j + 1 < gy.size(); j++) {
+                        int run = -1;  // start column of the current run of covered cells
+                        for (size_t i = 0; i + 1 <= gx.size(); i++) {
+                            bool in = false;
+                            if (i + 1 < gx.size()) {
+                                double x0 = gx[i], x1 = gx[i + 1], y0 = gy[j], y1 = gy[j + 1];
+                                double ex = (x1 - x0) * 1e-3, ey = (y1 - y0) * 1e-3;
+                                const Pt t[5] = {{(x0 + x1) / 2, (y0 + y1) / 2}, {x0 + ex, y0 + ey}, {x1 - ex, y0 + ey},
+                                                 {x0 + ex, y1 - ey}, {x1 - ex, y1 - ey}};
+                                int c = 0;
+                                for (const Pt &q : t) c += poly_inside(so.p, q.x, q.y, so.eo) ? 1 : 0;
+                                if (c != 0 && c != 5) { ok = false; break; }
+                                in = c == 5;
+                            }
+                            if (in && run < 0) run = int(i);
+                            if (!in && run >= 0) {
+                                rs.push_back(Rect{gx[size_t(run)], gy[j], gx[i], gy[j + 1]});
+                                run = -1;
+                            }
+                        }
+                    }
+                    if (ok && rs.size() <= 64) {
+                        so.rectset = true;
+                        so.rects = std::move(rs);
+                    }
+                }
+            }
+            // One axis-aligned rectangle: the bbox test alone is exact (half-open edges as poly_inside).
+            if (so.p.subpaths() == 1 && (so.p.pts.size() == 4 || (so.p.pts.size() == 5 && so.p.pts[4].x == so.p.pts[0].x && so.p.pts[4].y == so.p.pts[0].y))) {
+                bool r = true;
+                for (size_t i = 0; i < 4; i++) {
+                    const Pt a0 = so.p.pts[i], a1 = so.p.pts[(i + 1) % 4];
+                    if (a0.x != a1.x && a0.y != a1.y) r = false;
+                }
+                so.rect = r;
+            }
+            std::copy(o.col, o.col + 3, so.col);
+            if (o.is_pat) {
+                so.child = samp_compile(o.pat, depth + 1);
+                if (so.child < 0) return -1;
+            }
+            n.ops.push_back(std::move(so));
+        }
+        int idx = int(pc_->samp.size());
+        pc_->samp.push_back(std::move(n));
+        pc_->samp_idx[key] = idx;
+        return idx;
+    }
+    // Below this many device pixels a nested cell is its mean colour (the threshold of referencia.py's babel,
+    // 0.6 cells per pixel, as kret, BoquitaPDF, Quijote and PDFinitivo also use).
+    static double samp_lod() {
+        static const double v = getenv("PARROCHA_SAMPLOD") ? atof(getenv("PARROCHA_SAMPLOD")) : 1.0 / 0.6;
+        return v;
+    }
+    // Premultiplied colour at (x, y) in node n's pattern space; `pix` is a device pixel in those units.
+    void samp_at(int n, double x, double y, double pix, int depth, float out[4]) const {
+        const auto &N = pc_->samp[size_t(n)];
+        double u = x - N.bx0, v = y - N.by0;
+        u = u - std::floor(u / N.xs) * N.xs + N.bx0;
+        v = v - std::floor(v / N.ys) * N.ys + N.by0;
+        float acc[4] = {0, 0, 0, 0};
+        for (size_t k = N.ops.size(); k-- > 0;) {
+            const auto &o = N.ops[k];
+            const Rect &b = o.p.bbox;
+            if (o.rect) {
+                if (u < b.x0 || u >= b.x1 || v < b.y0 || v >= b.y1) continue;
+            } else if (o.rectset) {
+                if (u < b.x0 || u > b.x1 || v < b.y0 || v > b.y1) continue;
+                bool in = false;
+                for (const Rect &r : o.rects)
+                    if (u >= r.x0 && u < r.x1 && v >= r.y0 && v < r.y1) { in = true; break; }
+                if (!in) continue;
+            } else if (u < b.x0 || u > b.x1 || v < b.y0 || v > b.y1 || !poly_inside(o.p, u, v, o.eo, &o.sub_bb)) continue;
+            float l[4];
+            if (o.child < 0) {
+                l[0] = o.col[0]; l[1] = o.col[1]; l[2] = o.col[2]; l[3] = 1;
+            } else {
+                const auto &C = pc_->samp[size_t(o.child)];
+                double cpix = pix * C.inv_ex;
+                if (depth > 96 || !(std::max(C.xs, C.ys) >= samp_lod() * cpix)) {
+                    for (int i = 0; i < 4; i++) l[i] = C.avg[size_t(i)];
+                } else {
+                    Pt q = C.inv.apply({u, v});
+                    samp_at(o.child, q.x, q.y, cpix, depth + 1, l);
+                }
+            }
+            float r = 1.f - acc[3];
+            for (int i = 0; i < 4; i++) acc[i] += r * l[i];
+            if (acc[3] >= 0.99999f) break;
+        }
+        for (int i = 0; i < 4; i++) out[i] = acc[i];
+    }
+    // Whether the quad q (a pixel footprint in node n's space) lies in a single cell, inside one rectangle op
+    // with no op above it touching the quad: then every sample in it has the same colour, returned in `out`
+    // (the same value the 16 samples would average to). False when that cannot be shown cheaply.
+    struct SampStart { int node; Mat m; double pix; };  // where samples of a footprint can start
+    bool samp_uniform(int n, const Pt q0[4], double pix, int depth, float out[4], const Mat &cur, SampStart *st) const {
+        const auto &N = pc_->samp[size_t(n)];
+        double sx = std::floor((q0[0].x - N.bx0) / N.xs) * N.xs, sy = std::floor((q0[0].y - N.by0) / N.ys) * N.ys;
+        Pt q[4];
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (int i = 0; i < 4; i++) {
+            q[i] = {q0[i].x - sx, q0[i].y - sy};
+            x0 = std::min(x0, q[i].x); x1 = std::max(x1, q[i].x);
+            y0 = std::min(y0, q[i].y); y1 = std::max(y1, q[i].y);
+        }
+        if (!(x0 >= N.bx0 && x1 < N.bx0 + N.xs && y0 >= N.by0 && y1 < N.by0 + N.ys)) return false;
+        for (size_t k = N.ops.size(); k-- > 0;) {
+            const auto &o = N.ops[k];
+            const Rect &b = o.p.bbox;
+            if (x1 < b.x0 || x0 >= b.x1 || y1 < b.y0 || y0 >= b.y1) continue;  // misses this op entirely
+            if (o.rectset) {
+                bool inside = false, touch = false;
+                for (const Rect &r : o.rects) {
+                    if (x0 >= r.x0 && x1 < r.x1 && y0 >= r.y0 && y1 < r.y1) { inside = true; break; }
+                    if (!(x1 < r.x0 || x0 >= r.x1 || y1 < r.y0 || y0 >= r.y1)) touch = true;
+                }
+                if (!inside) {
+                    if (touch) return false;
+                    continue;
+                }
+                if (o.child < 0) {
+                    out[0] = o.col[0]; out[1] = o.col[1]; out[2] = o.col[2]; out[3] = 1;
+                    return true;
+                }
+                return false;  // a pattern-filled rectangle set: leave it to the samples
+            }
+            if (!o.rect) {
+                bool touch = false;  // does any subpath's box touch the quad's box?
+                for (const Rect &r : o.sub_bb)
+                    if (!(x1 < r.x0 || x0 > r.x1 || y1 < r.y0 || y0 > r.y1)) { touch = true; break; }
+                if (!touch) continue;
+                return false;
+            }
+            if (!(x0 >= b.x0 && x1 < b.x1 && y0 >= b.y0 && y1 < b.y1)) return false;  // partly covered
+            if (o.child < 0) {
+                out[0] = o.col[0]; out[1] = o.col[1]; out[2] = o.col[2]; out[3] = 1;
+                return true;
+            }
+            const auto &C = pc_->samp[size_t(o.child)];
+            double cpix = pix * C.inv_ex;
+            if (depth > 96 || !(std::max(C.xs, C.ys) >= samp_lod() * cpix)) {
+                for (int i = 0; i < 4; i++) out[i] = C.avg[size_t(i)];
+                if (out[3] < 0.99999f) return false;  // a see-through child: the ops below show
+                return true;
+            }
+            Pt cq[4];
+            for (int i = 0; i < 4; i++) cq[i] = C.inv.apply(q[i]);
+            // Every sample of the footprint lands in this child, inside this cell: they can start from there.
+            const Mat cm = cur.then(Mat{1, 0, 0, 1, -sx, -sy}).then(C.inv);
+            if (st) *st = SampStart{o.child, cm, cpix};
+            if (!samp_uniform(o.child, cq, cpix, depth + 1, out, cm, st) || out[3] < 0.99999f) return false;
+            return true;
+        }
+        out[0] = out[1] = out[2] = out[3] = 0;  // no op here: transparent
+        return true;
+    }
+
+    // Mean colour of every node reachable from n, children first (a 128×128 grid over the cell, with the
+    // children as their means: exact up to the grid's edge quantisation).
+    void samp_means(int n) {
+        auto &N = pc_->samp[size_t(n)];
+        if (N.state) return;
+        N.state = 1;
+        for (size_t k = 0; k < pc_->samp[size_t(n)].ops.size(); k++) {
+            int c = pc_->samp[size_t(n)].ops[k].child;
+            if (c >= 0) samp_means(c);
+        }
+        const auto &M = pc_->samp[size_t(n)];
+        // All rectangles: exact mean on the grid of their edges (each grid cell takes the topmost op).
+        {
+            // Few vertices: sample the centre of each cell of the grid of their coordinates, weighted by its area.
+            // Exact for rectilinear shapes (coverage is constant in each grid cell), including stroked
+            // rectangles, whose miter joins are triangles that fill the square corner; close for the rest.
+            bool all_rect = true;
+            std::vector<double> xs{M.bx0, M.bx0 + M.xs}, ys{M.by0, M.by0 + M.ys};
+            size_t npts = 0;
+            for (const auto &o : M.ops) {
+                for (size_t sp = 0; sp < o.p.starts.size() && all_rect; sp++) {
+                    size_t a0 = o.p.starts[sp], b0 = sp + 1 < o.p.starts.size() ? o.p.starts[sp + 1] : o.p.pts.size();
+                    for (size_t i = a0; i < b0; i++) {
+                        const Pt p0 = o.p.pts[i], p1 = o.p.pts[i + 1 < b0 ? i + 1 : a0];
+                        (void)p0; (void)p1;  // stroker joins are triangles whose union is the square corner: keep
+                    }
+                }
+                if (!all_rect) break;
+                for (const Pt &q : o.p.pts) {
+                    xs.push_back(std::clamp(q.x, M.bx0, M.bx0 + M.xs));
+                    ys.push_back(std::clamp(q.y, M.by0, M.by0 + M.ys));
+                }
+                npts += o.p.pts.size();
+            }
+            if (all_rect && npts <= 512) {
+                std::sort(xs.begin(), xs.end()); xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+                std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+                double acc[4] = {0, 0, 0, 0};
+                for (size_t j = 0; j + 1 < ys.size(); j++)
+                    for (size_t i = 0; i + 1 < xs.size(); i++) {
+                        double cx = (xs[i] + xs[i + 1]) / 2, cy = (ys[j] + ys[j + 1]) / 2;
+                        double ar = (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]);
+                        float l[4];
+                        samp_at(n, cx, cy, 1e300, 0, l);  // children as their means
+                        for (int k = 0; k < 4; k++) acc[k] += ar * l[k];
+                    }
+                auto &W = pc_->samp[size_t(n)];
+                const double area = M.xs * M.ys;
+                for (int k = 0; k < 4; k++) W.avg[size_t(k)] = float(acc[k] / area);
+                W.state = 2;
+                return;
+            }
+        }
+        const int G = 128;
+        double acc[4] = {0, 0, 0, 0};
+        for (int j = 0; j < G; j++)
+            for (int i = 0; i < G; i++) {
+                float l[4];
+                samp_at(n, M.bx0 + (i + 0.5) * M.xs / G, M.by0 + (j + 0.5) * M.ys / G, 1e300, 0, l);
+                for (int k = 0; k < 4; k++) acc[k] += l[k];
+            }
+        auto &W = pc_->samp[size_t(n)];
+        for (int k = 0; k < 4; k++) W.avg[size_t(k)] = float(acc[k] / (double(G) * G));
+        W.state = 2;
+    }
+    // Consecutive opaque-colour text fills with the same colour, alpha and clip are rasterised together.
+    struct TextBatch {
+        Polys polys;
+        float col[3] = {0, 0, 0};
+        float alpha = 1;
+        std::shared_ptr<SpanMask> clip;
+        bool active = false;
+    } tb_;
+    std::unordered_map<u64, std::unique_ptr<FontEntry>> fonts_;
+    std::unordered_map<std::string, std::shared_ptr<Type1Font>> std_fonts_;
+    int pending_clip_ = -1;  // -1 none, 0 nonzero, 1 even-odd
+    std::unordered_set<i64> form_stack_;
+    Polys scratch_;
+    std::unordered_map<u64, std::shared_ptr<Type4>> fn_cache_;
+    PatternCtx own_pc_;
+    PatternCtx *pc_;
+    Mat pat_base_;  // pattern space parent: the page's default matrix, or the enclosing tile's
+
+    struct PatInfo {
+        Obj obj;
+        double bbox[4], xstep, ystep;
+        Mat m;  // pattern space → device
+        Obj res;
+    };
+
+    Result<bool> pattern_info(const Obj &pat, PatInfo &pi) {
+        if (!pat.is(Kind::Stream)) return false;
+        TRY(pt, doc_.get(pat, st_.intern("PatternType")));
+        TRY(pty, doc_.get(pat, st_.intern("PaintType")));
+        if (!pt.is(Kind::Int) || pt.i != 1 || !pty.is(Kind::Int) || pty.i != 1) return false;  // uncoloured: later
+        TRY(bb, doc_.get(pat, st_.intern("BBox")));
+        TRY(xs, doc_.get(pat, st_.intern("XStep")));
+        TRY(ys, doc_.get(pat, st_.intern("YStep")));
+        if (!bb.is(Kind::Array) || bb.a != 4 || !xs.is_num() || !ys.is_num()) return false;
+        for (int i = 0; i < 4; i++) pi.bbox[i] = st_.array(bb)[size_t(i)].num();
+        if (pi.bbox[0] > pi.bbox[2]) std::swap(pi.bbox[0], pi.bbox[2]);
+        if (pi.bbox[1] > pi.bbox[3]) std::swap(pi.bbox[1], pi.bbox[3]);
+        pi.xstep = std::fabs(xs.num());
+        pi.ystep = std::fabs(ys.num());
+        if (!(pi.xstep > 0) || !(pi.ystep > 0) || !std::isfinite(pi.xstep) || !std::isfinite(pi.ystep)) return false;
+        Mat pm;
+        TRY(mo, doc_.get(pat, st_.intern("Matrix")));
+        if (mo.is(Kind::Array) && mo.a == 6) {
+            auto a = st_.array(mo);
+            pm = {a[0].num(), a[1].num(), a[2].num(), a[3].num(), a[4].num(), a[5].num()};
+        }
+        pi.m = pm.then(pat_base_);
+        if (!pi.m.finite()) return false;
+        TRY(r, doc_.get(pat, st_.intern("Resources")));
+        pi.res = r;
+        pi.obj = pat;
+        return true;
+    }
+
+    // Renders one cell [bx0, bx0+xstep) × [by0, by0+ystep) at `res` pixels per pattern unit.
+    Result<std::shared_ptr<Tile>> render_tile(const PatInfo &pi, double res) {
+        auto t = std::make_shared<Tile>();
+        t->xstep = pi.xstep;
+        t->ystep = pi.ystep;
+        t->bx0 = pi.bbox[0];
+        t->by0 = pi.bbox[1];
+        t->res = res;
+        t->w = std::max(1, int(std::ceil(pi.xstep * res)));
+        t->h = std::max(1, int(std::ceil(pi.ystep * res)));
+        pc_->pixels += u64(t->w) * u64(t->h);
+        if (pc_->pixels > (u64(1) << 28)) return fail(Err::Budget, "pattern tiles too large");
+        double sx = t->w / pi.xstep, sy = t->h / pi.ystep;
+        t->to_tile = {sx, 0, 0, -sy, -t->bx0 * sx, (t->by0 + pi.ystep) * sy};
+        Canvas tc(t->w, t->h, true);
+        auto data = doc_.stream_data(pi.obj);
+        if (data) {
+            u64 key = pi.obj.u;
+            pc_->active.insert(key);
+            pc_->depth++;
+            Interp sub(doc_, tc, pc_, t->to_tile);
+            TRY(rr, doc_.resolve(pi.res));
+            double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
+            auto r = sub.run_tile(Bytes{data->data(), data->size()}, rr, t->to_tile, bb);
+            pc_->depth--;
+            pc_->active.erase(key);
+            if (!r) return std::unexpected(r.error());
+        }
+        tc.flush();
+        t->rgba.resize(size_t(t->w) * size_t(t->h) * 4);
+        for (size_t i = 0; i < size_t(t->w) * size_t(t->h); i++) {
+            t->rgba[i * 4] = tc.rgb[i * 3];
+            t->rgba[i * 4 + 1] = tc.rgb[i * 3 + 1];
+            t->rgba[i * 4 + 2] = tc.rgb[i * 3 + 2];
+            t->rgba[i * 4 + 3] = tc.alpha[i];
+        }
+        return t;
+    }
+
+    // Average premultiplied colour of one cell (LOD for cells below a few pixels).
+    Result<std::array<float, 4>> pattern_average(const PatInfo &pi) {
+        u64 key = pi.obj.u;
+        auto it = pc_->avg.find(key);
+        if (it != pc_->avg.end()) return it->second;
+        std::array<float, 4> a{0, 0, 0, 0};
+        if (pc_->depth < 64 && !pc_->active.count(key)) {
+            static const double avg_px = getenv("PARROCHA_PATAVG") ? atof(getenv("PARROCHA_PATAVG")) : 16.0;
+            double res = avg_px / std::max(pi.xstep, pi.ystep);
+            TRY(t, render_tile(pi, res));
+            double acc[4] = {0, 0, 0, 0};
+            size_t n = size_t(t->w) * size_t(t->h);
+            for (size_t i = 0; i < n; i++)
+                for (int k = 0; k < 4; k++) acc[k] += t->rgba[i * 4 + size_t(k)];
+            for (int k = 0; k < 4; k++) a[size_t(k)] = float(acc[k] / double(n));
+        }
+        pc_->avg[key] = a;
+        return a;
+    }
+
+    // Paints mask `m` with the tiling pattern `pat`.
+    Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga) {
+        if (m.empty()) return true;
+        if (pat.is(Kind::Dict)) {  // shading pattern (PatternType 2)
+            TRY(pt, doc_.get(pat, st_.intern("PatternType")));
+            TRY(sh, doc_.get(pat, st_.intern("Shading")));
+            TRY(ty, doc_.get(sh, st_.intern("ShadingType")));
+            if (!pt.is(Kind::Int) || pt.i != 2 || !ty.is(Kind::Int) || (ty.i != 2 && ty.i != 3)) { stats.skipped++; return true; }
+            Mat pm;
+            TRY(mo, doc_.get(pat, st_.intern("Matrix")));
+            if (mo.is(Kind::Array) && mo.a == 6) {
+                auto a = st_.array(mo);
+                pm = {a[0].num(), a[1].num(), a[2].num(), a[3].num(), a[4].num(), a[5].num()};
+            }
+            return shade_axial_radial(sh, int(ty.i), pm.then(pat_base_), m, ga);
+        }
+        PatInfo pi;
+        TRY(ok, pattern_info(pat, pi));
+        if (!ok) { stats.skipped++; return true; }
+        u64 key = pi.obj.u;
+        if (pc_->active.count(key) || pc_->depth >= 64) return true;  // a pattern painting itself
+        double ex = pi.m.expansion();
+        double cell = ex * std::max(pi.xstep, pi.ystep);  // device pixels per cell
+        static const bool no_samp = getenv("PARROCHA_NOPATSAMP") != nullptr;
+        double ts0 = now();
+        const int sn = no_samp ? -1 : samp_compile(pi.obj);
+        double ts1 = now();
+        if (sn >= 0) samp_means(sn);
+        if (sn >= 0 && getenv("PARROCHA_TRAZA") && now() - ts0 > 0.001)
+            fprintf(stderr, "pattern sampler: %zu nodes, compile %.3fs, means %.3fs\n", pc_->samp.size(), ts1 - ts0, now() - ts1);
+        if (sn >= 0 && cell < samp_lod()) {
+            const auto &a = pc_->samp[size_t(sn)].avg;
+            if (a[3] <= 0.f) return true;
+            float col[3] = {a[0] / a[3], a[1] / a[3], a[2] / a[3]};
+            cv_.paint(m, col, ga * a[3], g().clip.get());
+            return true;
+        }
+        static const double lod_px = getenv("PARROCHA_PATLOD") ? atof(getenv("PARROCHA_PATLOD")) : 3.0;
+        if (sn < 0 && cell < lod_px) {
+            TRY(a, pattern_average(pi));
+            if (a[3] <= 0.f) return true;
+            float col[3] = {a[0] / a[3], a[1] / a[3], a[2] / a[3]};
+            cv_.paint(m, col, ga * a[3], g().clip.get());
+            return true;
+        }
+        Mat inv;
+        if (!pi.m.invert(&inv)) return true;
+        // Direct mode: when few cells cover the area, draw them in device space (no resampling, and exact for
+        // deep zooms where one cell is astronomically larger than the page).
+        {
+            int bx0 = cv_.w, by0 = m.y0, bx1 = 0, by1 = m.y0 + m.h;
+            for (const Span &sp : m.spans) { bx0 = std::min(bx0, int(sp.x0)); bx1 = std::max(bx1, int(sp.x1)); }
+            if (bx1 > bx0 && by1 > by0) {
+                double kx0 = 1e300, kx1 = -1e300, ky0 = 1e300, ky1 = -1e300;
+                for (Pt c : {Pt{double(bx0), double(by0)}, Pt{double(bx1), double(by0)}, Pt{double(bx0), double(by1)},
+                             Pt{double(bx1), double(by1)}}) {
+                    Pt q = inv.apply(c);
+                    double kx = std::floor((q.x - pi.bbox[0]) / pi.xstep), ky = std::floor((q.y - pi.bbox[1]) / pi.ystep);
+                    kx0 = std::fmin(kx0, kx); kx1 = std::fmax(kx1, kx);
+                    ky0 = std::fmin(ky0, ky); ky1 = std::fmax(ky1, ky);
+                }
+                // A cell's BBox may overhang its step: widen by one cell on each side.
+                kx0 -= 1; ky0 -= 1;
+                if (std::isfinite(kx0) && std::isfinite(ky0) && (kx1 - kx0 + 1) * (ky1 - ky0 + 1) <= 16 && ga >= 1.f) {
+                    // Opaque pattern: paint the cells straight onto the page, clipped to the filled area. Same pixels
+                    // as compositing an intermediate canvas (normal blending), without allocating one per level.
+                    auto clip0 = std::make_shared<SpanMask>(g().clip ? intersect(m, *g().clip) : m);
+                    TRY(rr, doc_.resolve(pi.res));
+                    auto data = doc_.stream_data(pi.obj);
+                    if (data) {
+                        pc_->active.insert(key);
+                        pc_->depth++;
+                        for (double ky = ky0; ky <= ky1; ky++)
+                            for (double kx = kx0; kx <= kx1; kx++) {
+                                Mat cell = Mat{1, 0, 0, 1, kx * pi.xstep, ky * pi.ystep}.then(pi.m);
+                                Interp sub(doc_, cv_, pc_, cell);
+                                double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
+                                (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb, clip0);
+                            }
+                        pc_->depth--;
+                        pc_->active.erase(key);
+                    }
+                    return true;
+                }
+                if (std::isfinite(kx0) && std::isfinite(ky0) && (kx1 - kx0 + 1) * (ky1 - ky0 + 1) <= 16) {
+                    int w = bx1 - bx0, h = by1 - by0;
+                    Canvas sc(w, h, true);
+                    Mat shift{1, 0, 0, 1, -double(bx0), -double(by0)};
+                    TRY(rr, doc_.resolve(pi.res));
+                    auto data = doc_.stream_data(pi.obj);
+                    if (data) {
+                        pc_->active.insert(key);
+                        pc_->depth++;
+                        for (double ky = ky0; ky <= ky1; ky++)
+                            for (double kx = kx0; kx <= kx1; kx++) {
+                                Mat cell = Mat{1, 0, 0, 1, kx * pi.xstep, ky * pi.ystep}.then(pi.m).then(shift);
+                                Interp sub(doc_, sc, pc_, cell);
+                                double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
+                                (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb);
+                            }
+                        pc_->depth--;
+                        pc_->active.erase(key);
+                    }
+                    sc.flush();
+                    auto shader = [&](int y, int x0, int x1, float *out) {
+                        for (int x = x0; x < x1; x++, out += 4) {
+                            int sx = x - bx0, sy = y - by0;
+                            if (sx < 0 || sy < 0 || sx >= w || sy >= h) { out[0] = out[1] = out[2] = out[3] = 0; continue; }
+                            size_t i = size_t(sy) * size_t(w) + size_t(sx);
+                            out[0] = sc.rgb[i * 3]; out[1] = sc.rgb[i * 3 + 1]; out[2] = sc.rgb[i * 3 + 2];
+                            out[3] = sc.alpha[i];
+                        }
+                    };
+                    cv_.paint_shader(m, shader, ga, g().clip.get());
+                    return true;
+                }
+            }
+        }
+        if (sn >= 0) {
+            const double pix = 1.0 / ex;  // a device pixel in pattern units
+            static const bool no_uniform = getenv("PARROCHA_NOSAMPUNI") != nullptr;
+            static const bool tr_samp = getenv("PARROCHA_TRAZA") != nullptr;
+            std::atomic<u64> uni_hits{0}, uni_miss{0};
+            auto shader = [&, sn, pix](int y, int x0, int x1, float *out) {
+                for (int x = x0; x < x1; x++, out += 4) {
+                    SampStart st{sn, inv, pix};
+                    if (!no_uniform) {
+                        // The footprint of the 16 samples (their convex hull, inset from the pixel's corners).
+                        const Pt c[4] = {inv.apply({x + 0.125, y + 0.125}), inv.apply({x + 0.875, y + 0.125}),
+                                         inv.apply({x + 0.875, y + 0.875}), inv.apply({x + 0.125, y + 0.875})};
+                        if (samp_uniform(sn, c, pix, 0, out, inv, &st)) { if (tr_samp) uni_hits++; continue; }
+                        if (tr_samp) uni_miss++;
+                    }
+                    const Mat &sm = st.m;
+                    // Quarter by quarter (4 samples each): a uniform quarter needs no sampling either.
+                    float acc[4] = {0, 0, 0, 0};
+                    for (int qj = 0; qj < 2; qj++)
+                        for (int qi = 0; qi < 2; qi++) {
+                            const double a0 = qi * 0.5 + 0.125, a1 = a0 + 0.25, b0 = qj * 0.5 + 0.125, b1 = b0 + 0.25;
+                            if (!no_uniform) {
+                                const Pt c[4] = {sm.apply({x + a0, y + b0}), sm.apply({x + a1, y + b0}),
+                                                 sm.apply({x + a1, y + b1}), sm.apply({x + a0, y + b1})};
+                                float l[4];
+                                if (samp_uniform(st.node, c, st.pix, 0, l, sm, nullptr)) {
+                                    for (int k = 0; k < 4; k++) acc[k] += 4 * l[k];
+                                    continue;
+                                }
+                            }
+                            for (int j = 2 * qj; j < 2 * qj + 2; j++)
+                                for (int i = 2 * qi; i < 2 * qi + 2; i++) {
+                                    Pt q = sm.apply({x + (i + 0.5) / 4, y + (j + 0.5) / 4});
+                                    float l[4];
+                                    samp_at(st.node, q.x, q.y, st.pix, 0, l);
+                                    for (int k = 0; k < 4; k++) acc[k] += l[k];
+                                }
+                        }
+                    for (int k = 0; k < 4; k++) out[k] = acc[k] / 16.f;
+                }
+            };
+            double tp0 = now();
+            cv_.paint_shader(m, shader, ga, g().clip.get());
+            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "pattern sampler: shade %.3fs, uniform %llu px, sampled %llu px\n", now() - tp0, (unsigned long long)uni_hits.load(), (unsigned long long)uni_miss.load());
+            return true;
+        }
+        static const double res_k = getenv("PARROCHA_PATRES") ? atof(getenv("PARROCHA_PATRES")) : 2.0;
+        double res = std::min(res_k * ex, 2048.0 / std::max(pi.xstep, pi.ystep));
+        // Reuse a tile rendered for the same pattern at (nearly) the same resolution.
+        u64 tkey = key * 1315423911u ^ u64(std::llround(std::log2(res) * 16));
+        std::shared_ptr<Tile> tile;
+        auto it = pc_->tiles.find(tkey);
+        if (it != pc_->tiles.end()) tile = it->second;
+        else {
+            TRY(t, render_tile(pi, res));
+            tile = t;
+            pc_->tiles[tkey] = tile;
+        }
+        const Tile &T = *tile;
+        const double ixs = 1.0 / T.xstep, iys = 1.0 / T.ystep;
+        auto shader = [&](int y, int x0, int x1, float *out) {
+            for (int x = x0; x < x1; x++, out += 4) {
+                float acc[4] = {0, 0, 0, 0};
+                for (int j = 0; j < 4; j++)
+                    for (int i = 0; i < 4; i++) {
+                        Pt q = inv.apply({x + (i + 0.5) / 4, y + (j + 0.5) / 4});
+                        double du = q.x - T.bx0, dv = q.y - T.by0;
+                        double u = du - std::floor(du * ixs) * T.xstep, v = dv - std::floor(dv * iys) * T.ystep;
+                        int tx = std::clamp(int(u / T.xstep * T.w), 0, T.w - 1);
+                        int ty = std::clamp(int((1 - v / T.ystep) * T.h), 0, T.h - 1);
+                        const float *p = T.rgba.data() + (size_t(ty) * size_t(T.w) + size_t(tx)) * 4;
+                        acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3];
+                    }
+                for (int k = 0; k < 4; k++) out[k] = acc[k] / 16.f;
+            }
+        };
+        cv_.paint_shader(m, shader, ga, g().clip.get());
+        return true;
+    }
+
+    // Loads a function usable for shading: a single FunctionType 4 for now.
+    Result<std::shared_ptr<Type4>> load_function(const Obj &ref, int nin) {
+        TRY(f, doc_.resolve(ref));
+        if (!f.is(Kind::Stream)) return fail(Err::Unsupported, "function: only type 4 streams so far");
+        u64 key = f.u;
+        auto it = fn_cache_.find(key);
+        if (it != fn_cache_.end()) return it->second;
+        TRY(ft, doc_.get(f, st_.intern("FunctionType")));
+        if (!ft.is(Kind::Int) || ft.i != 4) return fail(Err::Unsupported, "function: only type 4 so far");
+        TRY(dom, doc_.get(f, st_.intern("Domain")));
+        TRY(rng, doc_.get(f, st_.intern("Range")));
+        if (!dom.is(Kind::Array) || !rng.is(Kind::Array) || dom.a != u32(2 * nin) || rng.a % 2 || rng.a == 0 ||
+            rng.a > 32)
+            return fail(Err::Syntax, "function: bad Domain/Range");
+        auto code = doc_.stream_data(f);
+        if (!code) return fail(Err::Syntax, "function: unreadable stream");
+        double t0 = now();
+        double dom_v[16] = {};
+        for (u32 i = 0; i < dom.a && i < 16; i++) dom_v[i] = st_.array(dom)[i].num();
+        TRY(fn, compile_type4(Bytes{code->data(), code->size()}, nin, int(rng.a / 2), dom_v));
+        for (u32 i = 0; i < dom.a; i++) fn->domain[i] = st_.array(dom)[i].num();
+        for (u32 i = 0; i < rng.a; i++) fn->range[i] = st_.array(rng)[i].num();
+        if (getenv("PARROCHA_TRAZA"))
+            fprintf(stderr, "type4: %zu bytes → %zu units, %zu programs, %.3fs\n", code->size(), fn->units(),
+                    fn->programs(), now() - t0);
+        std::shared_ptr<Type4> sp(std::move(fn));
+        fn_cache_[key] = sp;
+        return sp;
+    }
+
+    // Any PDF function (or array of 1-output functions), for point evaluation. nin: expected inputs.
+    Result<std::unique_ptr<PdfFn>> load_pdffn(const Obj &ref, int nin, int depth = 0) {
+        if (depth > 8) return fail(Err::Budget, "function nesting");
+        TRY(f, doc_.resolve(ref));
+        auto F = std::make_unique<PdfFn>();
+        F->nin = nin;
+        if (f.is(Kind::Array)) {
+            F->type = -1;
+            for (const Obj &e : st_.array(f)) {
+                TRY(sub, load_pdffn(e, nin, depth + 1));
+                F->subs.push_back(std::move(sub));
+            }
+            F->nout = int(F->subs.size());
+            for (int i = 0; i < 2 * nin && i < 16; i++) F->dom[i] = (i & 1) ? 1e300 : -1e300;
+            return F;
+        }
+        if (!f.is(Kind::Dict) && !f.is(Kind::Stream)) return fail(Err::Syntax, "function: not a dictionary");
+        auto nums = [&](const char *k) -> Result<std::vector<double>> {
+            TRY(a, doc_.get(f, st_.intern(k)));
+            std::vector<double> v;
+            if (a.is(Kind::Array))
+                for (const Obj &e : st_.array(a)) { TRY(r, doc_.resolve(e)); v.push_back(r.num()); }
+            return v;
+        };
+        TRY(ft, doc_.get(f, st_.intern("FunctionType")));
+        if (!ft.is(Kind::Int)) return fail(Err::Syntax, "function: no FunctionType");
+        F->type = int(ft.i);
+        TRY(dom, nums("Domain"));
+        if (dom.size() >= 2) { nin = std::min(int(dom.size() / 2), 8); F->nin = nin; }
+        for (int i = 0; i < 2 * nin && i < 16; i++) F->dom[i] = i < int(dom.size()) ? dom[size_t(i)] : (i & 1);
+        TRY(rng, nums("Range"));
+        if (rng.size() >= 2) {
+            F->has_rng = true;
+            F->nout = std::min(int(rng.size() / 2), 16);
+            for (int i = 0; i < 2 * F->nout; i++) F->rng[i] = rng[size_t(i)];
+        }
+        switch (F->type) {
+        case 2: {
+            TRY(c0, nums("C0"));
+            TRY(c1, nums("C1"));
+            F->c0 = c0.empty() ? std::vector<double>{0} : c0;
+            F->c1 = c1.empty() ? std::vector<double>{1} : c1;
+            F->nout = int(std::max(F->c0.size(), F->c1.size()));
+            TRY(n, doc_.get(f, st_.intern("N")));
+            F->N = n.num();
+            return F;
+        }
+        case 3: {
+            TRY(fs, doc_.get(f, st_.intern("Functions")));
+            if (!fs.is(Kind::Array) || fs.a == 0) return fail(Err::Syntax, "function 3: no Functions");
+            for (const Obj &e : st_.array(fs)) {
+                TRY(sub, load_pdffn(e, 1, depth + 1));
+                F->subs.push_back(std::move(sub));
+            }
+            TRY(b, nums("Bounds"));
+            TRY(e, nums("Encode"));
+            F->bounds = b;
+            F->enc = e;
+            if (F->bounds.size() + 1 != F->subs.size() || F->enc.size() < 2 * F->subs.size())
+                return fail(Err::Syntax, "function 3: bad Bounds/Encode");
+            if (!F->has_rng) F->nout = F->subs[0]->nout;
+            return F;
+        }
+        case 4: {
+            TRY(t4, load_function(f, nin));
+            F->t4 = t4;
+            F->nout = t4->nout;
+            F->t4s = t4->make_scratch();
+            F->t4in.assign(size_t(nin) * Type4::LANES, 0.0);
+            F->t4out.assign(size_t(F->nout) * Type4::LANES, 0.0);
+            return F;
+        }
+        case 0: {
+            if (!f.is(Kind::Stream) || !F->has_rng) return fail(Err::Syntax, "function 0: not a stream");
+            TRY(sz, nums("Size"));
+            TRY(bps, doc_.get(f, st_.intern("BitsPerSample")));
+            int bits = bps.is(Kind::Int) ? int(bps.i) : 8;
+            if (int(sz.size()) != nin || !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 12 || bits == 16 || bits == 24 || bits == 32))
+                return fail(Err::Syntax, "function 0: bad Size/BitsPerSample");
+            size_t total = size_t(F->nout);
+            for (double s : sz) {
+                if (!(s >= 1 && s <= 1 << 20)) return fail(Err::Syntax, "function 0: bad Size");
+                F->size.push_back(int(s));
+                total *= size_t(s);
+                if (total > (1u << 24)) return fail(Err::Budget, "function 0: too many samples");
+            }
+            TRY(en, nums("Encode"));
+            TRY(de, nums("Decode"));
+            F->encode = en;
+            if (F->encode.size() < size_t(2 * nin)) {
+                F->encode.clear();
+                for (int s : F->size) { F->encode.push_back(0); F->encode.push_back(s - 1); }
+            }
+            F->decode = de.size() >= size_t(2 * F->nout) ? de : std::vector<double>(F->rng, F->rng + 2 * F->nout);
+            auto data = doc_.stream_data(f);
+            if (!data) return fail(Err::Syntax, "function 0: unreadable samples");
+            const std::vector<u8> &d = *data;
+            F->samples.resize(total);
+            double mx = std::ldexp(1.0, bits) - 1;
+            u64 bitpos = 0;
+            for (size_t i = 0; i < total; i++, bitpos += u64(bits)) {
+                u64 v = 0;
+                for (int b = 0; b < bits; b++) {
+                    u64 p = bitpos + u64(b);
+                    int bit = p / 8 < d.size() ? (d[p / 8] >> (7 - p % 8)) & 1 : 0;
+                    v = v << 1 | u64(bit);
+                }
+                F->samples[i] = double(v) / mx;
+            }
+            return F;
+        }
+        }
+        return fail(Err::Unsupported, "function type");
+    }
+
+    // Resolves a colour space object (name or array) to its component count and converter.
+    Result<CSInfo> parse_cs(const Obj &csr, const Obj &res, int depth = 0) {
+        CSInfo ci;
+        if (depth > 8) return ci;
+        TRY(cs, doc_.resolve(csr));
+        Obj fam = cs;
+        if (cs.is(Kind::Array) && cs.a > 0) { TRY(f0, doc_.resolve(st_.array(cs)[0])); fam = f0; }
+        if (!fam.is(Kind::Name)) return ci;
+        auto f = st_.name_str(fam.a);
+        auto arg = [&](size_t i) -> Result<Obj> {
+            if (!cs.is(Kind::Array) || cs.a <= i) return Obj::null();
+            return doc_.resolve(st_.array(cs)[i]);
+        };
+        auto device = [&](int n) { ci.n = n; return ci; };
+        if (f == "DeviceGray" || f == "G" || f == "CalGray") return device(1);
+        if (f == "DeviceRGB" || f == "RGB" || f == "CalRGB") return device(3);
+        if (f == "DeviceCMYK" || f == "CMYK") return device(4);
+        if (f == "Pattern") { ci.pattern = true; ci.n = 0; return ci; }
+        if (!cs.is(Kind::Array)) {
+            // A named resource (e.g. /CS0 inside an Indexed base).
+            TRY(r, resource(res, "ColorSpace", Bytes{reinterpret_cast<const u8 *>(f.data()), f.size()}));
+            if (r.is(Kind::Null)) return device(1);
+            return parse_cs(r, res, depth + 1);
+        }
+        if (f == "ICCBased") {
+            TRY(icc, arg(1));
+            Obj nn = st_.get(icc, n_N_);
+            return device(nn.is(Kind::Int) && (nn.i == 1 || nn.i == 3 || nn.i == 4) ? int(nn.i) : 3);
+        }
+        auto conv = std::make_shared<ColorConv>();
+        if (f == "Lab") {
+            conv->k = ColorConv::Lab;
+            conv->nin = 3;
+            TRY(d, arg(1));
+            if (d.is(Kind::Dict)) {
+                TRY(wp, doc_.get(d, st_.intern("WhitePoint")));
+                if (wp.is(Kind::Array) && wp.a == 3) for (int i = 0; i < 3; i++) conv->wp[i] = st_.array(wp)[size_t(i)].num();
+                TRY(rg, doc_.get(d, st_.intern("Range")));
+                if (rg.is(Kind::Array) && rg.a == 4) for (int i = 0; i < 4; i++) conv->range[i] = st_.array(rg)[size_t(i)].num();
+            }
+            conv->init[1] = std::clamp(0.0, conv->range[0], conv->range[1]);
+            conv->init[2] = std::clamp(0.0, conv->range[2], conv->range[3]);
+        } else if (f == "Separation" || f == "DeviceN") {
+            conv->k = ColorConv::Tint;
+            TRY(names, arg(1));
+            conv->nin = f == "Separation" ? 1 : names.is(Kind::Array) ? std::clamp(int(names.a), 1, 8) : 1;
+            TRY(alt, arg(2));
+            TRY(altci, parse_cs(alt, res, depth + 1));
+            if (altci.pattern || altci.n < 1) return device(1);
+            conv->base = altci.conv;
+            if (!conv->base) {
+                conv->base = std::make_shared<ColorConv>();
+                conv->base->dev_n = altci.n;
+                conv->base->nin = altci.n;
+            }
+            TRY(fr, arg(3));
+            auto fn = load_pdffn(fr, conv->nin);
+            if (!fn) return device(1);
+            conv->fn = std::move(*fn);
+            for (int i = 0; i < conv->nin; i++) conv->init[i] = 1;
+        } else if (f == "Indexed" || f == "I") {
+            conv->k = ColorConv::Indexed;
+            conv->nin = 1;
+            TRY(b, arg(1));
+            TRY(bci, parse_cs(b, res, depth + 1));
+            if (bci.pattern || bci.n < 1) return device(1);
+            conv->base = bci.conv;
+            if (!conv->base) {
+                conv->base = std::make_shared<ColorConv>();
+                conv->base->dev_n = bci.n;
+                conv->base->nin = bci.n;
+            }
+            TRY(hv, arg(2));
+            conv->hival = std::clamp(int(hv.num()), 0, 255);
+            TRY(lk, arg(3));
+            if (lk.is(Kind::String)) {
+                auto s = st_.str(lk);
+                conv->lut.assign(s.begin(), s.end());
+            } else if (lk.is(Kind::Stream)) {
+                auto d = doc_.stream_data(lk);
+                if (d) conv->lut = std::move(*d);
+            }
+        } else {
+            return device(1);
+        }
+        ci.n = conv->nin;
+        ci.conv = conv;
+        return ci;
+    }
+
+    // Free-form (4) and lattice (5) Gouraud meshes, point-sampled at pixel centres in painter's order. Triangles in
+    // such meshes are usually smaller than a pixel; each covers the centres inside it with its interpolated colour.
+    Result<bool> shade_mesh(const Obj &sh, int type) {
+        if (!sh.is(Kind::Stream)) return true;
+        struct MT {
+            double t0 = now();
+            ~MT() { if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "shade_mesh total %.3fs\n", now() - t0); }
+        } mt_total;
+        auto geti = [&](const char *k, i64 def) -> i64 {
+            auto v = doc_.get(sh, st_.intern(k));
+            return v && v->is(Kind::Int) ? v->i : def;
+        };
+        int bpc = int(geti("BitsPerCoordinate", 0)), bpcomp = int(geti("BitsPerComponent", 0));
+        int bpf = int(geti("BitsPerFlag", 8));
+        i64 vpr = geti("VerticesPerRow", 0);
+        TRY(fo, doc_.get(sh, st_.intern("Function")));
+        if (!fo.is(Kind::Null)) { stats.skipped++; return true; }  // parametric meshes: later
+        TRY(cso, doc_.get(sh, st_.intern("ColorSpace")));
+        int nc = 3;
+        if (cso.is(Kind::Name)) {
+            auto f = st_.name_str(cso.a);
+            nc = f == "DeviceGray" ? 1 : f == "DeviceCMYK" ? 4 : 3;
+        }
+        TRY(dec, doc_.get(sh, st_.intern("Decode")));
+        if (!dec.is(Kind::Array) || dec.a < u32(4 + 2 * nc)) return true;
+        double D[16];
+        for (int i = 0; i < 4 + 2 * nc && i < 16; i++) D[i] = st_.array(dec)[size_t(i)].num();
+        bool ok_bits = (bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 12 || bpc == 16 || bpc == 24 || bpc == 32) &&
+                       (bpcomp >= 1 && bpcomp <= 16) && (type == 5 ? vpr >= 2 : (bpf == 2 || bpf == 4 || bpf == 8));
+        if (!ok_bits) return true;
+        double mtd = now();
+        if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "shade_mesh setup %.3fs\n", mtd - mt_total.t0);
+        auto big = big_stream(sh, u64(4) << 20);
+        decltype(doc_.stream_data(sh)) data;
+        const u8 *bp;
+        size_t nbits, bit = 0;
+        if (big) {
+            bp = big->b.p;
+            nbits = big->b.n * 8;
+        } else {
+            data = doc_.stream_data(sh);
+            if (!data) return true;
+            bp = data->data();
+            nbits = data->size() * 8;
+        }
+        if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh stream: %zu bytes, parallel %d, %.3fs\n", nbits / 8, int(bool(big)), now() - mtd);
+        auto rd = [&](int nb, bool *ok) -> u64 {
+            if (bit + size_t(nb) > nbits) { *ok = false; return 0; }
+            u64 v = 0;
+            if (!(bit & 7) && !(nb & 7)) {  // byte-aligned fast path (8/16/24/32-bit fields)
+                const u8 *q = bp + (bit >> 3);
+                for (int i = 0; i < nb; i += 8) v = (v << 8) | *q++;
+                bit += size_t(nb);
+                return v;
+            }
+            for (int i = 0; i < nb; i++, bit++) v = (v << 1) | ((bp[bit >> 3] >> (7 - (bit & 7))) & 1);
+            return v;
+        };
+        double cmax = std::ldexp(1.0, bpc) - 1, kmax = std::ldexp(1.0, bpcomp) - 1;
+        struct V { float x, y, c[3]; };
+        const Mat &M = g().ctm;
+        auto read_vertex = [&](V *v) -> bool {
+            bool ok = true;
+            double x = D[0] + double(rd(bpc, &ok)) * (D[1] - D[0]) / cmax;
+            double y = D[2] + double(rd(bpc, &ok)) * (D[3] - D[2]) / cmax;
+            double comp[4];
+            for (int k = 0; k < nc; k++) comp[k] = D[4 + 2 * k] + double(rd(bpcomp, &ok)) * (D[5 + 2 * k] - D[4 + 2 * k]) / kmax;
+            if (!ok) return false;
+            Pt d = M.apply({x, y});
+            v->x = float(d.x);
+            v->y = float(d.y);
+            to_rgb(comp, nc, v->c);
+            return true;
+        };
+        int W = cv_.w, H = cv_.h;
+        std::vector<float> img(size_t(W) * size_t(H) * 3);
+        std::vector<u8> valid(size_t(W) * size_t(H));
+        u64 tris = 0;
+        auto tri_band = [&](const V &a, const V &b, const V &c, int ylo, int yhi) {
+            float y0 = std::fmin(a.y, std::fmin(b.y, c.y)), y1 = std::fmax(a.y, std::fmax(b.y, c.y));
+            if (!(y1 >= float(ylo) && y0 <= float(yhi) + 1.f)) return;
+            float x0 = std::fmin(a.x, std::fmin(b.x, c.x)), x1 = std::fmax(a.x, std::fmax(b.x, c.x));
+            int ix0 = std::max(0, int(std::ceil(x0 - 0.5f))), ix1 = std::min(W - 1, int(std::floor(x1 - 0.5f)));
+            int iy0 = std::max(ylo, int(std::ceil(y0 - 0.5f))), iy1 = std::min(yhi, int(std::floor(y1 - 0.5f)));
+            if (ix0 > ix1 || iy0 > iy1) return;
+            double area = double(b.x - a.x) * (c.y - a.y) - double(b.y - a.y) * (c.x - a.x);
+            if (area == 0 || !std::isfinite(area)) return;
+            for (int y = iy0; y <= iy1; y++)
+                for (int x = ix0; x <= ix1; x++) {
+                    double px = x + 0.5, py = y + 0.5;
+                    double w0 = (double(b.x - px) * (c.y - py) - double(b.y - py) * (c.x - px)) / area;
+                    double w1 = (double(c.x - px) * (a.y - py) - double(c.y - py) * (a.x - px)) / area;
+                    double w2 = 1 - w0 - w1;
+                    if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                    size_t i = size_t(y) * size_t(W) + size_t(x);
+                    for (int k = 0; k < 3; k++) img[i * 3 + size_t(k)] = float(w0 * a.c[k] + w1 * b.c[k] + w2 * c.c[k]);
+                    valid[i] = 1;
+                }
+        };
+        auto tri = [&](const V &a, const V &b, const V &c) { tris++; tri_band(a, b, c, 0, H - 1); };
+        if (type == 5) {
+            // Decode the whole lattice, then rasterise in horizontal bands in parallel: each band walks the
+            // triangles in painter's order, so every pixel sees the same sequence as a serial pass.
+            // Lattice vertices are fixed-size bit records (no flags): rows decode in parallel from their offsets.
+            const size_t bpv = size_t(2 * bpc + nc * bpcomp);
+            const size_t rows = nbits / (bpv * size_t(vpr));
+            // Default-initialised (no 180 MB zero fill for a 3000² lattice): every vertex is decoded below.
+            std::unique_ptr<V[]> lat_mem(new V[rows * size_t(vpr)]);
+            struct { V *p; V *data() const { return p; } V &operator[](size_t i) const { return p[i]; } } lat{lat_mem.get()};
+            auto rd_at = [&](size_t &pos, int nb) -> u64 {
+                u64 v = 0;
+                if (!(pos & 7) && !(nb & 7)) {
+                    const u8 *q = bp + (pos >> 3);
+                    for (int i = 0; i < nb; i += 8) v = (v << 8) | *q++;
+                } else {
+                    for (int i = 0; i < nb; i++, pos++) v = (v << 1) | ((bp[pos >> 3] >> (7 - (pos & 7))) & 1);
+                    return v;
+                }
+                pos += size_t(nb);
+                return v;
+            };
+            const int nchunks = int(std::min<size_t>(rows, 256));
+            double mt0 = now();
+            Pool::get().parallel_for(nchunks, [&](int ci) {
+                size_t r0 = rows * size_t(ci) / size_t(nchunks), r1 = rows * size_t(ci + 1) / size_t(nchunks);
+                for (size_t k = r0 * size_t(vpr); k < r1 * size_t(vpr); k++) {
+                    size_t pos = k * bpv;
+                    double x = D[0] + double(rd_at(pos, bpc)) * (D[1] - D[0]) / cmax;
+                    double y = D[2] + double(rd_at(pos, bpc)) * (D[3] - D[2]) / cmax;
+                    double comp[4];
+                    for (int c = 0; c < nc; c++) comp[c] = D[4 + 2 * c] + double(rd_at(pos, bpcomp)) * (D[5 + 2 * c] - D[4 + 2 * c]) / kmax;
+                    Pt d = M.apply({x, y});
+                    lat[k].x = float(d.x);
+                    lat[k].y = float(d.y);
+                    to_rgb(comp, nc, lat[k].c);
+                }
+            });
+            tris = rows > 1 ? u64(rows - 1) * u64(vpr - 1) * 2 : 0;
+            // y-range of each strip (lattice rows r-1, r), in chunks of columns: a band skips whole chunks whose
+            // range misses it (the chunk range contains each of its triangles' ranges: same result).
+            constexpr i64 CW = 16;
+            const i64 nck = (vpr - 1 + CW - 1) / CW;
+            std::vector<float> clo(rows * size_t(nck)), chi(rows * size_t(nck));
+            Pool::get().parallel_for(nchunks, [&](int ci) {
+                size_t r0 = std::max<size_t>(1, rows * size_t(ci) / size_t(nchunks)), r1 = rows * size_t(ci + 1) / size_t(nchunks);
+                for (size_t r = r0; r < r1; r++) {
+                    const V *pv = lat.data() + (r - 1) * size_t(vpr), *rw = lat.data() + r * size_t(vpr);
+                    for (i64 k = 0; k < nck; k++) {
+                        float lo = INFINITY, hi = -INFINITY;
+                        for (i64 i = k * CW; i <= std::min(vpr - 1, (k + 1) * CW); i++) {
+                            lo = std::fmin(lo, std::fmin(pv[i].y, rw[i].y));
+                            hi = std::fmax(hi, std::fmax(pv[i].y, rw[i].y));
+                        }
+                        clo[r * size_t(nck) + size_t(k)] = lo;
+                        chi[r * size_t(nck) + size_t(k)] = hi;
+                    }
+                }
+            });
+            double mt1 = now();
+            int nb = std::max(1, std::min(int(cpu_count()) * 2, H / 8));
+            std::atomic<int> nextb{0};
+            std::atomic<u64> visited_all{0};
+            Pool::get().parallel_for(std::min(nb, int(cpu_count())), [&](int) {
+              u64 visited = 0;
+              struct VA { std::atomic<u64> &a; u64 &v; ~VA() { a += v; } } va{visited_all, visited};
+              for (int bi; (bi = nextb.fetch_add(1)) < nb;) {
+                int ylo = int(i64(H) * bi / nb), yhi = int(i64(H) * (bi + 1) / nb) - 1;
+                for (size_t r = 1; r < rows; r++) {
+                    const V *pv = lat.data() + (r - 1) * size_t(vpr), *rw = lat.data() + r * size_t(vpr);
+                    for (i64 k = 0; k < nck; k++) {
+                        float lo = clo[r * size_t(nck) + size_t(k)], hi = chi[r * size_t(nck) + size_t(k)];
+                        if (!(hi >= float(ylo) && lo <= float(yhi) + 1.f)) continue;  // all-NaN chunks draw nothing anyway
+                        visited += u64(std::min(vpr - 1, (k + 1) * CW) - k * CW) * 2;
+                        for (i64 i = k * CW; i < std::min(vpr - 1, (k + 1) * CW); i++) {
+                            tri_band(pv[i], pv[i + 1], rw[i], ylo, yhi);
+                            tri_band(pv[i + 1], rw[i + 1], rw[i], ylo, yhi);
+                        }
+                    }
+                }
+              }
+            });
+            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh lattice %zu x %lld: decode %.3fs, raster %.3fs, %llu triangle visits in %d bands\n", rows, (long long)vpr, mt1 - mt0, now() - mt1, (unsigned long long)visited_all.load(), nb);
+        } else if (type == 6 || type == 7) {
+            // Coons (6) and tensor-product (7) patches: each patch is evaluated as a bicubic tensor surface (a
+            // Coons patch through its equivalent interior points, §8.7.4.5.7) on an n×n grid sized to ~4 device
+            // px per cell, with bilinear corner colours, and drawn as Gouraud triangles.
+            struct P2 { double x, y; };
+            P2 bnd[12], prevb[12];
+            double col[4][4], prevc[4][4];
+            bool have_prev = false;
+            auto read_pt = [&](P2 *p) -> bool {
+                bool ok = true;
+                p->x = D[0] + double(rd(bpc, &ok)) * (D[1] - D[0]) / cmax;
+                p->y = D[2] + double(rd(bpc, &ok)) * (D[3] - D[2]) / cmax;
+                return ok;
+            };
+            auto read_col = [&](double *c) -> bool {
+                bool ok = true;
+                for (int k = 0; k < nc; k++) c[k] = D[4 + 2 * k] + double(rd(bpcomp, &ok)) * (D[5 + 2 * k] - D[4 + 2 * k]) / kmax;
+                return ok;
+            };
+            for (int guard = 0; guard < (1 << 24); guard++) {
+                bool ok = true;
+                u64 f = rd(bpf, &ok);
+                if (!ok) break;
+                int first = 0, firstc = 0;
+                if (f != 0) {
+                    if (!have_prev || f > 3) break;
+                    static const int seg[4][4] = {{0, 0, 0, 0}, {3, 4, 5, 6}, {6, 7, 8, 9}, {9, 10, 11, 0}};
+                    static const int cseg[4][2] = {{0, 0}, {1, 2}, {2, 3}, {3, 0}};
+                    for (int i = 0; i < 4; i++) bnd[i] = prevb[seg[f][i]];
+                    for (int k = 0; k < 4; k++) { col[0][k] = prevc[cseg[f][0]][k]; col[1][k] = prevc[cseg[f][1]][k]; }
+                    first = 4;
+                    firstc = 2;
+                }
+                P2 inner[4];
+                bool good = true;
+                for (int i = first; i < 12 && good; i++) good = read_pt(&bnd[i]);
+                if (type == 7) for (int i = 0; i < 4 && good; i++) good = read_pt(&inner[i]);
+                for (int i = firstc; i < 4 && good; i++) good = read_col(col[i]);
+                if (!good) break;
+                bit = (bit + 7) & ~size_t(7);  // patches start on byte boundaries
+                std::copy(bnd, bnd + 12, prevb);
+                std::memcpy(prevc, col, sizeof col);
+                have_prev = true;
+                // Control grid P[i][j]: i along u (left edge → right edge), j along v (bottom → top).
+                P2 P[4][4];
+                P[0][0] = bnd[0]; P[0][1] = bnd[1]; P[0][2] = bnd[2]; P[0][3] = bnd[3];
+                P[1][3] = bnd[4]; P[2][3] = bnd[5]; P[3][3] = bnd[6];
+                P[3][2] = bnd[7]; P[3][1] = bnd[8]; P[3][0] = bnd[9];
+                P[2][0] = bnd[10]; P[1][0] = bnd[11];
+                if (type == 7) {
+                    P[1][1] = inner[0]; P[1][2] = inner[1]; P[2][2] = inner[2]; P[2][1] = inner[3];
+                } else {
+                    auto in = [&](P2 A, P2 B, P2 C, P2 Dd, P2 E, P2 F, P2 G, P2 Hh) {
+                        return P2{(-4 * A.x + 6 * (B.x + C.x) - 2 * (Dd.x + E.x) + 3 * (F.x + G.x) - Hh.x) / 9,
+                                  (-4 * A.y + 6 * (B.y + C.y) - 2 * (Dd.y + E.y) + 3 * (F.y + G.y) - Hh.y) / 9};
+                    };
+                    P[1][1] = in(P[0][0], P[0][1], P[1][0], P[0][3], P[3][0], P[3][1], P[1][3], P[3][3]);
+                    P[1][2] = in(P[0][3], P[0][2], P[1][3], P[0][0], P[3][3], P[3][2], P[1][0], P[3][0]);
+                    P[2][2] = in(P[3][3], P[3][2], P[2][3], P[3][0], P[0][3], P[2][0], P[0][2], P[0][0]);
+                    P[2][1] = in(P[3][0], P[3][1], P[2][0], P[3][3], P[0][0], P[0][1], P[2][3], P[0][3]);
+                }
+                // Grid density from the device size of the control hull.
+                double mnx = 1e300, mny = 1e300, mxx = -1e300, mxy = -1e300;
+                for (auto &r : P) for (auto &q : r) {
+                    Pt d = M.apply({q.x, q.y});
+                    mnx = std::fmin(mnx, d.x); mxx = std::fmax(mxx, d.x); mny = std::fmin(mny, d.y); mxy = std::fmax(mxy, d.y);
+                }
+                if (!(mxx >= 0 && mny <= H && mxy >= 0 && mnx <= W)) continue;
+                int n = std::clamp(int(std::ceil(std::fmax(mxx - mnx, mxy - mny) / 4)), 1, 64);
+                auto bern = [](double t, double b[4]) {
+                    double s = 1 - t;
+                    b[0] = s * s * s; b[1] = 3 * t * s * s; b[2] = 3 * t * t * s; b[3] = t * t * t;
+                };
+                std::vector<V> grid(size_t(n + 1) * size_t(n + 1));
+                for (int a = 0; a <= n; a++)
+                    for (int b = 0; b <= n; b++) {
+                        double u = double(a) / n, v = double(b) / n, bu[4], bv[4];
+                        bern(u, bu);
+                        bern(v, bv);
+                        double x = 0, y = 0;
+                        for (int i = 0; i < 4; i++)
+                            for (int j = 0; j < 4; j++) { x += bu[i] * bv[j] * P[i][j].x; y += bu[i] * bv[j] * P[i][j].y; }
+                        double c[4];
+                        for (int k = 0; k < nc; k++)
+                            c[k] = (1 - u) * (1 - v) * col[0][k] + (1 - u) * v * col[1][k] + u * v * col[2][k] + u * (1 - v) * col[3][k];
+                        V &o = grid[size_t(a) * size_t(n + 1) + size_t(b)];
+                        Pt d = M.apply({x, y});
+                        o.x = float(d.x);
+                        o.y = float(d.y);
+                        to_rgb(c, nc, o.c);
+                    }
+                for (int a = 0; a < n; a++)
+                    for (int b = 0; b < n; b++) {
+                        const V &p00 = grid[size_t(a) * size_t(n + 1) + size_t(b)], &p01 = grid[size_t(a) * size_t(n + 1) + size_t(b + 1)];
+                        const V &p10 = grid[size_t(a + 1) * size_t(n + 1) + size_t(b)], &p11 = grid[size_t(a + 1) * size_t(n + 1) + size_t(b + 1)];
+                        tri(p00, p10, p11);
+                        tri(p00, p11, p01);
+                    }
+            }
+        } else {
+            V va{}, vb{}, vc{};
+            int have = 0;
+            for (;;) {
+                bool ok = true;
+                u64 f = rd(bpf, &ok);
+                V v{};
+                if (!ok || !read_vertex(&v)) break;
+                bit = (bit + 7) & ~size_t(7);  // each vertex is byte aligned
+                if (f == 0 || have < 2) {
+                    if (f == 0) have = have >= 3 ? 1 : have + 1;
+                    if (have <= 1) { va = v; have = 1; continue; }
+                    if (have == 2 && f == 0 && vb.x == 0 && vb.y == 0 && false) {}
+                }
+                // Simplified flag handling: f = 0 starts/continues a fresh triangle; 1 and 2 share edges.
+                if (f == 0) {
+                    if (have == 2) { vb = v; continue; }
+                    vc = v;
+                    tri(va, vb, vc);
+                    have = 3;
+                } else if (f == 1) {
+                    va = vb; vb = vc; vc = v;
+                    tri(va, vb, vc);
+                } else {
+                    vb = vc; vc = v;
+                    tri(va, vb, vc);
+                }
+            }
+        }
+        double mt2 = now();
+        cv_.blend = g().bm;
+        cv_.img_alpha = g().fa;
+        cv_.paint_image(0, 0, W, H, img.data(), valid.data(), g().clip.get());
+        cv_.blend = 0;
+        cv_.img_alpha = 1;
+        if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh type %d: %llu triangles, paint %.3fs\n", type, (unsigned long long)tris, now() - mt2);
+        return true;
+    }
+
+    SpanMask full_mask() const {
+        SpanMask m;
+        m.y0 = 0;
+        m.h = cv_.h;
+        m.row.resize(size_t(cv_.h) + 1);
+        m.spans.reserve(size_t(cv_.h));
+        for (int y = 0; y < cv_.h; y++) {
+            m.row[size_t(y)] = u32(y);
+            m.spans.push_back({0, cv_.w, 1.f});
+        }
+        m.row[size_t(cv_.h)] = u32(cv_.h);
+        return m;
+    }
+
+    // Axial (2) and radial (3) shadings over the mask m: one sample per pixel centre into a 1024-entry colour
+    // table over the parameter domain. to_dev maps shading space to device space.
+    Result<bool> shade_axial_radial(const Obj &sh, int type, const Mat &to_dev, const SpanMask &m, float alpha) {
+        if (m.empty()) return true;
+        auto nums = [&](const char *k) -> Result<std::vector<double>> {
+            TRY(a, doc_.get(sh, st_.intern(k)));
+            std::vector<double> v;
+            if (a.is(Kind::Array)) for (const Obj &e : st_.array(a)) { TRY(r, doc_.resolve(e)); v.push_back(r.num()); }
+            return v;
+        };
+        TRY(co, nums("Coords"));
+        if (co.size() != (type == 2 ? 4u : 6u)) { stats.skipped++; return true; }
+        TRY(dm, nums("Domain"));
+        double t0 = dm.size() == 2 ? dm[0] : 0, t1 = dm.size() == 2 ? dm[1] : 1;
+        TRY(exo, doc_.get(sh, st_.intern("Extend")));
+        bool e0 = false, e1 = false;
+        if (exo.is(Kind::Array) && exo.a == 2) {
+            e0 = st_.array(exo)[0].kind == Kind::Bool && st_.array(exo)[0].i;
+            e1 = st_.array(exo)[1].kind == Kind::Bool && st_.array(exo)[1].i;
+        }
+        TRY(cso, doc_.get(sh, st_.intern("ColorSpace")));
+        TRY(ci, parse_cs(cso, Obj::null()));
+        if (ci.pattern || ci.n < 1) { stats.skipped++; return true; }
+        TRY(fo, doc_.get(sh, st_.intern("Function")));
+        auto fnr = load_pdffn(fo, 1);
+        if (!fnr) { stats.skipped++; return true; }
+        std::unique_ptr<PdfFn> fn = std::move(*fnr);
+        constexpr int LUT = 1024;
+        std::vector<float> lut(size_t(LUT) * 3);
+        for (int i = 0; i < LUT; i++) {
+            double t = t0 + (t1 - t0) * i / (LUT - 1), c[16] = {};
+            fn->eval(&t, c);
+            float *o = &lut[size_t(i) * 3];
+            if (ci.conv) ci.conv->rgb(c, o);
+            else to_rgb(c, ci.n, o);
+        }
+        Mat inv;
+        if (!to_dev.invert(&inv)) return true;
+        double x0 = co[0], y0 = co[1];
+        double dx = (type == 2 ? co[2] : co[3]) - x0, dy = (type == 2 ? co[3] : co[4]) - y0;
+        double r0 = type == 3 ? co[2] : 0, dr = type == 3 ? co[5] - co[2] : 0;
+        double den = dx * dx + dy * dy, qa = den - dr * dr;
+        // Parameter s in [0, 1] (extended beyond when allowed) for a point in shading space; NaN: not painted.
+        auto param = [=](double px, double py) -> double {
+            double ox = px - x0, oy = py - y0;
+            if (type == 2) {
+                if (den == 0) return NAN;
+                double s = (ox * dx + oy * dy) / den;
+                if (s < 0) return e0 ? 0 : NAN;
+                if (s > 1) return e1 ? 1 : NAN;
+                return s;
+            }
+            double qb = ox * dx + oy * dy + r0 * dr, qc = ox * ox + oy * oy - r0 * r0;
+            double cand[2];
+            int nc = 0;
+            if (std::fabs(qa) < 1e-12) {
+                if (qb != 0) cand[nc++] = qc / (2 * qb);
+            } else {
+                double disc = qb * qb - qa * qc;
+                if (disc < 0) return NAN;
+                double sq = std::sqrt(disc);
+                double s1 = (qb + sq) / qa, s2 = (qb - sq) / qa;
+                cand[nc++] = std::fmax(s1, s2);
+                cand[nc++] = std::fmin(s1, s2);
+            }
+            for (int i = 0; i < nc; i++) {
+                double s = cand[i];
+                if (r0 + s * dr < 0) continue;
+                if (s > 1) { if (e1) return 1 + 0 * s; continue; }
+                if (s < 0) { if (e0) return 0; continue; }
+                return s;
+            }
+            return NAN;
+        };
+        // Extended radial: points beyond s=1 take the end colour only when they lie on an extended circle;
+        // the candidate order above already prefers the larger s, so clamping the chosen s is what remains.
+        auto shader = [&](int y, int xa, int xb, float *out) {
+            for (int x = xa; x < xb; x++, out += 4) {
+                Pt q = inv.apply({x + 0.5, y + 0.5});
+                double s = param(q.x, q.y);
+                if (std::isnan(s)) { out[0] = out[1] = out[2] = out[3] = 0; continue; }
+                int i = std::clamp(int(std::lround(std::clamp(s, 0.0, 1.0) * (LUT - 1))), 0, LUT - 1);
+                out[0] = lut[size_t(i) * 3]; out[1] = lut[size_t(i) * 3 + 1]; out[2] = lut[size_t(i) * 3 + 2];
+                out[3] = 1;
+            }
+        };
+        cv_.blend = g().bm;
+        cv_.paint_shader(m, shader, alpha, g().clip.get());
+        cv_.blend = 0;
+        return true;
+    }
+
+    Result<bool> shade(const Obj &res, Bytes name) {
+        if (oc_hidden_) return true;
+        TRY(sh, resource(res, "Shading", name));
+        if (!sh.is(Kind::Dict) && !sh.is(Kind::Stream)) return true;
+        TRY(ty, doc_.get(sh, st_.intern("ShadingType")));
+        if (ty.is(Kind::Int) && ty.i >= 4 && ty.i <= 7) return shade_mesh(sh, int(ty.i));
+        if (ty.is(Kind::Int) && (ty.i == 2 || ty.i == 3)) {
+            SpanMask m = full_mask();
+            return shade_axial_radial(sh, int(ty.i), g().ctm, m, g().fa);
+        }
+        if (!ty.is(Kind::Int) || ty.i != 1) { stats.skipped++; return true; }
+        // Colour space: component count.
+        TRY(cso, doc_.get(sh, st_.intern("ColorSpace")));
+        int ncomp = 3;
+        if (cso.is(Kind::Name)) {
+            auto f = st_.name_str(cso.a);
+            ncomp = f == "DeviceGray" ? 1 : f == "DeviceCMYK" ? 4 : 3;
+        }
+        double dom[4] = {0, 1, 0, 1};
+        TRY(d, doc_.get(sh, st_.intern("Domain")));
+        if (d.is(Kind::Array) && d.a == 4) for (int i = 0; i < 4; i++) dom[i] = st_.array(d)[size_t(i)].num();
+        Mat sm;
+        TRY(mo, doc_.get(sh, st_.intern("Matrix")));
+        if (mo.is(Kind::Array) && mo.a == 6) {
+            auto a = st_.array(mo);
+            sm = {a[0].num(), a[1].num(), a[2].num(), a[3].num(), a[4].num(), a[5].num()};
+        }
+        TRY(fo, doc_.get(sh, st_.intern("Function")));
+        auto fnr = load_function(fo, 2);
+        if (!fnr) {
+            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "shading function: %s\n", fnr.error().what);
+            stats.skipped++;
+            return true;
+        }
+        std::shared_ptr<Type4> fn = *fnr;
+        if (fn->nout != ncomp) { stats.skipped++; return true; }
+        Mat full = sm.then(g().ctm), inv;  // domain space → device
+        if (!full.invert(&inv)) return true;
+        // Window: clip bounds, else the canvas.
+        int x0 = 0, y0 = 0, x1 = cv_.w, y1 = cv_.h;
+        const SpanMask *clip = g().clip.get();
+        if (clip) {
+            y0 = std::max(0, clip->y0);
+            y1 = std::min(cv_.h, clip->y0 + clip->h);
+            int mnx = cv_.w, mxx = 0;
+            for (const Span &sp : clip->spans) { mnx = std::min(mnx, int(sp.x0)); mxx = std::max(mxx, int(sp.x1)); }
+            x0 = mnx;
+            x1 = mxx;
+        }
+        if (x1 <= x0 || y1 <= y0) return true;
+        int w = x1 - x0, h = y1 - y0;
+        std::vector<float> img(size_t(w) * size_t(h) * 3);
+        std::vector<u8> valid(size_t(w) * size_t(h));
+        std::atomic<int> next_row{0};
+        const int batch = fn->batch_hint();
+        const int rows_per = std::max(1, batch / std::max(1, w));  // a batch spans several rows
+        auto work = [&]() {
+            constexpr int L = Type4::LANES;
+            auto scratch = fn->make_scratch();
+            std::vector<double> in(2 * L), out(size_t(ncomp) * L);
+            std::vector<size_t> idx(L);
+            int n = 0;
+            auto flush = [&]() {
+                if (!n) return;
+                fn->eval(in.data(), out.data(), n, *scratch);
+                for (int i = 0; i < n; i++) {
+                    double v[4];
+                    for (int k = 0; k < ncomp; k++) v[k] = out[size_t(k) * L + i];
+                    float rgb[3];
+                    to_rgb(v, ncomp, rgb);
+                    size_t p = idx[size_t(i)];
+                    img[p * 3] = rgb[0];
+                    img[p * 3 + 1] = rgb[1];
+                    img[p * 3 + 2] = rgb[2];
+                    valid[p] = 1;
+                }
+                n = 0;
+            };
+            for (int r0; (r0 = next_row.fetch_add(rows_per)) < h;) {
+                for (int r = r0; r < std::min(h, r0 + rows_per); r++) {
+                    int y = y0 + r;
+                    for (int x = x0; x < x1; x++) {
+                        Pt q = inv.apply({x + 0.5, y + 0.5});
+                        if (!(q.x >= dom[0] && q.x <= dom[1] && q.y >= dom[2] && q.y <= dom[3])) continue;
+                        in[size_t(n)] = q.x;
+                        in[size_t(L) + size_t(n)] = q.y;
+                        idx[size_t(n)] = size_t(r) * size_t(w) + size_t(x - x0);
+                        if (++n == batch) flush();
+                    }
+                }
+                flush();
+            }
+        };
+        // Threads only pay off for large areas: small shadings (often thousands per page) run inline.
+        size_t px = size_t(w) * size_t(h);
+        unsigned nt = std::max(1u, std::min({32u, cpu_count(), unsigned(px / 32768 + 1), unsigned(h)}));
+        Pool::get().parallel_for(int(nt), [&](int) { work(); });
+        cv_.blend = g().bm;
+        cv_.img_alpha = g().fa;
+        cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
+        cv_.blend = 0;
+        cv_.img_alpha = 1;
+        return true;
+    }
+
+    GState &g() { return gs_.back(); }
+
+    double tol() const { return 0.2; }
+
+    void paint_polys(const Polys &p, Rule rule, const float col[3], float alpha) {
+        if (painter_ && !(g().bm && !getenv_nobm_)) {
+            defer_fill(p, rule, col, alpha, g().clip);
+            return;
+        }
+        sync_canvas();
+        if (g().bm && !getenv_nobm_) {
+            SpanMask m = rasterize(p, rule, cv_.w, cv_.h);
+            const float c[3] = {col[0], col[1], col[2]};
+            auto shader = [c](int, int xa, int xb, float *out) {
+                for (int x = xa; x < xb; x++, out += 4) { out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = 1; }
+            };
+            cv_.blend = g().bm;
+            cv_.paint_shader(m, shader, alpha, g().clip.get());
+            cv_.blend = 0;
+            return;
+        }
+        paint_polys_at(p, rule, col, alpha, g().clip);
+    }
+    // The plain (normal blend) part of paint_polys; runs on the painter thread when painting is deferred, so it
+    // reads no graphics state (the clip comes as an argument).
+    void paint_polys_at(const Polys &p, Rule rule, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+        // Sub-pixel shapes (whole bbox inside one pixel): coverage is the enclosed area, no scan conversion.
+        // Exact for one simple polygon; for several overlapping pieces (stroke quads) the summed area, capped at
+        // one, slightly overestimates the union (LOD, abismo's ~1 px octagons and hairline cells).
+        // Generalised to bboxes spanning up to 2×2 pixels: each subpath is clipped to each cell
+        // (Sutherland–Hodgman) and its area taken there; per cell the subpath areas add up, capped at 1.
+        if (!p.pts.empty() && p.bbox.x0 >= 0 && p.bbox.y0 >= 0 && p.bbox.x1 <= cv_.w && p.bbox.y1 <= cv_.h &&
+            !small_off_) {
+            double fx = std::floor(p.bbox.x0), fy = std::floor(p.bbox.y0);
+            int nx = p.bbox.x1 <= fx + 1 ? 1 : p.bbox.x1 <= fx + 2 ? 2 : 0;
+            int ny = p.bbox.y1 <= fy + 1 ? 1 : p.bbox.y1 <= fy + 2 ? 2 : 0;
+            if (nx && ny) {
+                double cov[2][2] = {{0, 0}, {0, 0}};
+                Pt bufA[64], bufB[64];
+                for (size_t k = 0; k < p.subpaths(); k++) {
+                    auto sp = p.sub(k);
+                    if (sp.size() < 3) continue;
+                    if (nx == 1 && ny == 1) {
+                        double a = 0;
+                        for (size_t i = 0; i < sp.size(); i++) {
+                            const Pt &A = sp[i], &B = sp[(i + 1) % sp.size()];
+                            a += A.x * B.y - B.x * A.y;
+                        }
+                        cov[0][0] += std::fabs(a) * 0.5;
+                        continue;
+                    }
+                    if (sp.size() > 24) { nx = 0; break; }  // too long for the stack buffers: general path
+                    for (int cy = 0; cy < ny; cy++)
+                        for (int cx = 0; cx < nx; cx++) {
+                            double X0 = fx + cx, X1 = X0 + 1, Y0 = fy + cy, Y1 = Y0 + 1;
+                            int n = int(sp.size());
+                            for (int i = 0; i < n; i++) bufA[i] = sp[size_t(i)];
+                            Pt *in = bufA, *out = bufB;
+                            // Clip against the 4 cell edges.
+                            for (int e = 0; e < 4 && n > 0; e++) {
+                                int m = 0;
+                                auto inside = [&](const Pt &q) {
+                                    return e == 0 ? q.x >= X0 : e == 1 ? q.x <= X1 : e == 2 ? q.y >= Y0 : q.y <= Y1;
+                                };
+                                auto cut = [&](const Pt &P, const Pt &Q) {
+                                    double t;
+                                    if (e < 2) { double X = e == 0 ? X0 : X1; t = (X - P.x) / (Q.x - P.x); return Pt{X, P.y + (Q.y - P.y) * t}; }
+                                    double Y = e == 2 ? Y0 : Y1;
+                                    t = (Y - P.y) / (Q.y - P.y);
+                                    return Pt{P.x + (Q.x - P.x) * t, Y};
+                                };
+                                for (int i = 0; i < n; i++) {
+                                    const Pt &P = in[i], &Q = in[(i + 1) % n];
+                                    bool ip = inside(P), iq = inside(Q);
+                                    if (ip) out[m++] = P;
+                                    if (ip != iq) out[m++] = cut(P, Q);
+                                }
+                                std::swap(in, out);
+                                n = m;
+                            }
+                            double a = 0;
+                            for (int i = 0; i < n; i++) {
+                                const Pt &A = in[i], &B = in[(i + 1) % n];
+                                a += A.x * B.y - B.x * A.y;
+                            }
+                            cov[cy][cx] += std::fabs(a) * 0.5;
+                        }
+                }
+                if (nx) {
+                    SpanMask &m = small_m_;
+                    m.y0 = int(fy);
+                    m.h = ny;
+                    m.row.clear();
+                    m.spans.clear();
+                    for (int cy = 0; cy < ny; cy++) {
+                        m.row.push_back(u32(m.spans.size()));
+                        for (int cx = 0; cx < nx; cx++) {
+                            float c = float(std::fmin(1.0, cov[cy][cx]));
+                            if (c > 0) m.spans.push_back(Span{i32(fx) + cx, i32(fx) + cx + 1, c});
+                        }
+                    }
+                    m.row.push_back(u32(m.spans.size()));
+                    if (!m.spans.empty()) cv_.paint(m, col, alpha, clip.get());
+                    return;
+                }
+            }
+        }
+        if (rect_mask(p, small_m_)) {
+            if (op_prof_) rect_hits_++;
+            if (!small_m_.spans.empty()) cv_.paint(small_m_, col, alpha, clip.get());
+            return;
+        }
+        if (op_prof_ && p.subpaths() == 1 && p.sub(0).size() <= 5 && rect_miss_print_++ < 2) {
+            for (const Pt &q : p.sub(0)) fprintf(stderr, "  miss pt %.17g %.17g\n", q.x, q.y);
+        }
+        cv_.fill(p, rule, col, alpha, clip);
+    }
+
+    // One axis-aligned rectangle (4 or 5 points): exact area coverage without scan conversion.
+    bool rect_mask(const Polys &p, SpanMask &m) {
+        if (p.subpaths() != 1 || small_off_) return false;
+        auto sp = p.sub(0);
+        size_t n = sp.size();
+        if (n == 5 && sp[4].x == sp[0].x && sp[4].y == sp[0].y) n = 4;
+        if (n != 4) return false;
+        const Rect &b = p.bbox;
+        for (size_t i = 0; i < 4; i++)
+            if (!((sp[i].x == b.x0 || sp[i].x == b.x1) && (sp[i].y == b.y0 || sp[i].y == b.y1))) return false;
+        // The four points must be the four distinct corners.
+        if (!(b.x1 > b.x0 && b.y1 > b.y0)) { m.spans.clear(); m.row.clear(); m.h = 0; return true; }
+        for (size_t i = 0; i < 4; i++)
+            if (sp[i].x == sp[(i + 1) % 4].x && sp[i].y == sp[(i + 1) % 4].y) return false;
+        double x0 = std::max(0.0, b.x0), x1 = std::min(double(cv_.w), b.x1);
+        double y0 = std::max(0.0, b.y0), y1 = std::min(double(cv_.h), b.y1);
+        m.spans.clear();
+        m.row.clear();
+        if (!(x1 > x0 && y1 > y0)) { m.h = 0; return true; }
+        int iy0 = int(std::floor(y0)), iy1 = int(std::ceil(y1));
+        int ix0 = int(std::floor(x0)), ix1 = int(std::ceil(x1));
+        m.y0 = iy0;
+        m.h = iy1 - iy0;
+        for (int y = iy0; y < iy1; y++) {
+            m.row.push_back(u32(m.spans.size()));
+            double fy = std::min(y1, double(y + 1)) - std::max(y0, double(y));
+            if (fy <= 0) continue;
+            if (ix1 - ix0 == 1) {
+                float c = float(fy * (x1 - x0));
+                if (c > 0) m.spans.push_back(Span{ix0, ix1, c});
+                continue;
+            }
+            double fl = double(ix0 + 1) - x0, fr = x1 - double(ix1 - 1);
+            if (fl > 0) m.spans.push_back(Span{ix0, ix0 + 1, float(fy * fl)});
+            if (ix1 - 1 > ix0 + 1) m.spans.push_back(Span{ix0 + 1, ix1 - 1, float(fy)});
+            if (fr > 0) m.spans.push_back(Span{ix1 - 1, ix1, float(fy * fr)});
+        }
+        m.row.push_back(u32(m.spans.size()));
+        return true;
+    }
+
+    u64 ft_n_ = 0, ft_cyc_ = 0, ft_pts_ = 0;
+    void flush_text() {
+        if (!tb_.active) return;
+        tb_.active = false;
+        if (tb_.polys.pts.empty()) return;
+        u64 c0 = cycles();
+        ft_n_++; ft_pts_ += tb_.polys.pts.size();
+        if (painter_) {
+            std::array<float, 3> c{tb_.col[0], tb_.col[1], tb_.col[2]};
+            defer([this, pc = std::move(tb_.polys), c, a = tb_.alpha, clip = tb_.clip] {
+                SpanMask m = rasterize(pc, Rule::NonZero, cv_.w, cv_.h);
+                cv_.paint(m, c.data(), a, clip.get());
+            });
+            tb_.polys = Polys{};
+        } else {
+            SpanMask m = rasterize(tb_.polys, Rule::NonZero, cv_.w, cv_.h);
+            u64 c1 = cycles();
+            cv_.paint(m, tb_.col, tb_.alpha, tb_.clip.get());
+            if (trace_glyphs_) fprintf(stderr, "flush_text: rasterize %.1fM cyc (%zu spans, %d rows, bbox %.0f-%.0f x %.0f-%.0f), paint %.1fM\n", double(c1 - c0) / 1e6, m.spans.size(), m.h,
+                                       tb_.polys.bbox.x0, tb_.polys.bbox.x1, tb_.polys.bbox.y0, tb_.polys.bbox.y1, double(cycles() - c1) / 1e6);
+        }
+        ft_cyc_ += cycles() - c0;
+        tb_.polys.pts.clear();
+        tb_.polys.starts.clear();
+        tb_.polys.bbox = Rect::none();
+        tb_.clip.reset();
+    }
+
+    // Adds the current path (glyph outlines) to the text batch.
+    void batch_text_fill() {
+        stats.fills++;
+        flatten(path_, g().ctm, tol(), scratch_);
+        const GState &G = g();
+        bool same = tb_.active && tb_.alpha == G.fa && tb_.clip == G.clip && tb_.col[0] == G.fill[0] &&
+                    tb_.col[1] == G.fill[1] && tb_.col[2] == G.fill[2];
+        if (!same || tb_.polys.pts.size() > (1u << 22)) {
+            flush_text();
+            tb_.active = true;
+            tb_.alpha = G.fa;
+            tb_.clip = G.clip;
+            std::copy(G.fill, G.fill + 3, tb_.col);
+        }
+        u32 base = u32(tb_.polys.pts.size());
+        for (u32 st : scratch_.starts) tb_.polys.starts.push_back(base + st);
+        tb_.polys.pts.insert(tb_.polys.pts.end(), scratch_.pts.begin(), scratch_.pts.end());
+        if (!scratch_.pts.empty()) {
+            tb_.polys.bbox.add({scratch_.bbox.x0, scratch_.bbox.y0});
+            tb_.polys.bbox.add({scratch_.bbox.x1, scratch_.bbox.y1});
+        }
+    }
+
+    void fill(Rule rule) {
+        if (nested_) {
+            // Only opaque solid fills that cover every live sample.
+            flatten(path_, g().ctm, tol(), scratch_);
+            bool rect = scratch_.subpaths() == 1 && scratch_.pts.size() >= 4 && scratch_.pts.size() <= 5;
+            if (rect) {
+                for (const Pt &p : scratch_.pts)
+                    if (!((p.x == scratch_.bbox.x0 || p.x == scratch_.bbox.x1) && (p.y == scratch_.bbox.y0 || p.y == scratch_.bbox.y1))) rect = false;
+            }
+            auto covers_rect = [&](const Rect &lv) {
+                return lv.empty() || (scratch_.bbox.x0 <= lv.x0 && scratch_.bbox.x1 >= lv.x1 && scratch_.bbox.y0 <= lv.y0 && scratch_.bbox.y1 >= lv.y1);
+            };
+            // Cheap superset first; the exact bounds (a replay of the logged clips) only when it does not decide.
+            bool covers = covers_rect(nested_->live_bound()) || covers_rect(nested_->live());
+            if (!rect || !covers || g().fill_pattern || g().fa < 1) nested_abort_ = true;
+            else nested_->set_col(g().fill);
+            (void)rule;
+            return;
+        }
+        if (oc_hidden_) return;
+        if (rec_) { rec_fill(rule == Rule::EvenOdd); return; }
+        flush_text();
+        stats.fills++;
+        if (painter_ && !g().fill_pattern && !(g().bm && !getenv_nobm_)) {
+            defer_path_fill(path_, g().ctm, rule, g().fill, g().fa, g().clip);
+            return;
+        }
+        flatten(path_, g().ctm, tol(), scratch_);
+        if (g().fill_pattern) {
+            sync_canvas();
+            if (g().fill_pat.is(Kind::Null)) { stats.skipped++; return; }
+            SpanMask m = rasterize(scratch_, rule, cv_.w, cv_.h);
+            if (!paint_pattern(m, g().fill_pat, g().fa)) stats.skipped++;
+            return;
+        }
+        paint_polys(scratch_, rule, g().fill, g().fa);
+    }
+
+    void stroke() {
+        if (oc_hidden_) return;
+        if (rec_) { rec_stroke(); return; }
+        flush_text();
+        stats.strokes++;
+        if (g().stroke_pattern && g().stroke_pat.is(Kind::Null)) { stats.skipped++; return; }
+        const Mat &m = g().ctm;
+        double ex = m.expansion();
+        if (!(ex > 0) || !std::isfinite(ex)) return;
+        StrokeStyle ss = g().ss;
+        double w = ss.width;
+        if (w <= 0) w = 1.0 / ex;  // thinnest line: one device pixel
+        float alpha = g().sa;
+        // Dash level of detail: a period far below a pixel draws as a solid line with the dash duty cycle.
+        std::vector<double> dash = ss.dash;
+        double on = 0, total = 0;
+        for (size_t i = 0; i < dash.size(); i++) {
+            total += dash[i];
+            if (i % 2 == 0) on += dash[i];
+        }
+        if (dash.size() % 2 == 1) { on = total; total *= 2; }  // odd arrays repeat: on/off swap
+        bool dashing = !dash.empty() && total > 0;
+        if (dashing && total * ex < 0.125) {
+            alpha *= float(on / total);
+            dashing = false;
+        }
+        u64 c0 = cycles();
+        Polys user;
+        std::vector<bool> closed;
+        flatten(path_, Mat{}, tol() / ex, user, &closed);
+        u64 c1 = cycles();
+        // LOD "hairline area": strokes under 0.25 px are their ink area (w · length · |det|) spread along the
+        // pixels each segment crosses, capped at 1 per pixel. Joins and caps (O(w²)) are dropped.
+        if (w * ex < 0.25 && !g().stroke_pattern && !no_hair_) {
+            hairline_area(user, closed, m, w, dashing ? float(0) : alpha, dashing, dash, total, ss);
+            return;
+        }
+        Polys out;
+        Stroker sk{out, m, w / 2, std::clamp(int(w * ex * 2) + 8, 8, 128), w * ex < 0.5};
+        for (size_t i = 0; i < user.subpaths(); i++) {
+            auto sp = user.sub(i);
+            if (!dashing) {
+                sk.polyline(sp, closed[i], ss);
+                continue;
+            }
+            dash_polyline(sk, sp, closed[i], ss, dash, total);
+        }
+        u64 c2 = cycles();
+        if (op_prof_) {
+            fprintf(stderr, "stroke: %zu pts %zu subpaths, dev width %.3f, dashing %d: flatten %.0fM stroker %.0fM cyc, out %zu pts",
+                    user.pts.size(), user.subpaths(), w * ex, int(dashing), double(c1 - c0) / 1e6, double(c2 - c1) / 1e6, out.pts.size());
+        }
+        struct PT { bool on; u64 c; ~PT() { if (on) fprintf(stderr, " paint %.0fM\n", double(cycles() - c) / 1e6); } } pt{op_prof_, c2};
+        if (g().stroke_pattern) {
+            sync_canvas();
+            SpanMask mk = rasterize(out, Rule::NonZero, cv_.w, cv_.h);
+            if (!paint_pattern(mk, g().stroke_pat, alpha)) stats.skipped++;
+            return;
+        }
+        paint_polys(out, Rule::NonZero, g().stroke, alpha);
+    }
+
+
+    // ---- hairline area deposit
+    std::vector<float> hair_acc_;
+    std::vector<u32> hair_touch_;
+    const bool no_hair_ = getenv("PARROCHA_NOHAIR") != nullptr;
+    void hairline_area(const Polys &user, const std::vector<bool> &closed, const Mat &m, double w, float alpha,
+                       bool dashing, const std::vector<double> &dash, double total, const StrokeStyle &ss) {
+        if (dashing) {  // dashed thin strokes: the dash duty cycle as alpha (dash LOD at this scale)
+            double on = 0;
+            for (size_t i = 0; i < dash.size(); i++) if (i % 2 == 0) on += dash[i];
+            if (dash.size() % 2 == 1) on = total / 2;
+            alpha = g().sa * float(total > 0 ? on / total : 1);
+        }
+        (void)ss;
+        const int W = cv_.w, H = cv_.h;
+        if (hair_acc_.size() != size_t(W) * size_t(H)) hair_acc_.assign(size_t(W) * size_t(H), 0.f);
+        hair_touch_.clear();
+        const double det = std::fabs(m.det());
+        auto deposit = [&](Pt ua, Pt ub) {
+            double ulen = std::hypot(ub.x - ua.x, ub.y - ua.y);
+            if (!(ulen > 0)) return;
+            double area = w * ulen * det;
+            Pt a = m.apply(ua), b = m.apply(ub);
+            // Clip to the canvas (parametric), then walk the grid.
+            double t0 = 0, t1 = 1, dx = b.x - a.x, dy = b.y - a.y;
+            auto clipt = [&](double p, double q) {
+                if (p == 0) return q >= 0;
+                double r = q / p;
+                if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+                else { if (r < t0) return false; if (r < t1) t1 = r; }
+                return true;
+            };
+            if (!clipt(-dx, a.x) || !clipt(dx, W - a.x) || !clipt(-dy, a.y) || !clipt(dy, H - a.y)) return;
+            if (t1 <= t0) return;
+            double x = a.x + dx * t0, y = a.y + dy * t0;
+            int ix = std::min(W - 1, std::max(0, int(std::floor(x)))), iy = std::min(H - 1, std::max(0, int(std::floor(y))));
+            int sx = dx > 0 ? 1 : dx < 0 ? -1 : 0, sy = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+            double tdx = sx ? std::fabs(1.0 / dx) : 1e300, tdy = sy ? std::fabs(1.0 / dy) : 1e300;
+            double tmx = sx > 0 ? (ix + 1 - a.x) / dx : sx < 0 ? (ix - a.x) / dx : 1e300;
+            double tmy = sy > 0 ? (iy + 1 - a.y) / dy : sy < 0 ? (iy - a.y) / dy : 1e300;
+            double t = t0;
+            for (int guard = 0; guard < 4 * (W + H) && t < t1; guard++) {
+                double tn = std::min({tmx, tmy, t1});
+                float add = float(area * (tn - t));
+                size_t idx = size_t(iy) * size_t(W) + size_t(ix);
+                if (hair_acc_[idx] == 0.f) hair_touch_.push_back(u32(idx));
+                hair_acc_[idx] += add;
+                t = tn;
+                if (t >= t1) break;
+                if (tmx < tmy) { ix += sx; tmx += tdx; if (ix < 0 || ix >= W) break; }
+                else { iy += sy; tmy += tdy; if (iy < 0 || iy >= H) break; }
+            }
+        };
+        for (size_t i = 0; i < user.subpaths(); i++) {
+            auto sp = user.sub(i);
+            for (size_t k = 0; k + 1 < sp.size(); k++) deposit(sp[k], sp[k + 1]);
+            if (closed[i] && sp.size() > 2) deposit(sp.back(), sp.front());
+        }
+        if (hair_touch_.empty()) return;
+        std::sort(hair_touch_.begin(), hair_touch_.end());
+        SpanMask mk;
+        mk.y0 = int(hair_touch_.front() / u32(W));
+        int ylast = int(hair_touch_.back() / u32(W));
+        mk.h = ylast - mk.y0 + 1;
+        mk.row.assign(size_t(mk.h) + 1, 0);
+        int cur = mk.y0;
+        mk.row[0] = 0;
+        for (u32 idx : hair_touch_) {
+            int y = int(idx / u32(W)), x = int(idx % u32(W));
+            while (cur < y) { cur++; mk.row[size_t(cur - mk.y0)] = u32(mk.spans.size()); }
+            float c = std::min(1.f, hair_acc_[idx]);
+            hair_acc_[idx] = 0.f;
+            if (!(c > 0)) continue;
+            if (!mk.spans.empty() && int(idx / u32(W)) == y && mk.spans.back().x1 == x && mk.spans.back().a == c &&
+                mk.row[size_t(y - mk.y0)] < mk.spans.size())
+                mk.spans.back().x1++;
+            else mk.spans.push_back(Span{x, x + 1, c});
+        }
+        while (cur < ylast + 1) { cur++; mk.row[size_t(cur - mk.y0)] = u32(mk.spans.size()); }
+        if (painter_) {
+            std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
+            defer([this, mk = std::move(mk), c, alpha, clip = g().clip] { cv_.paint(mk, c.data(), alpha, clip.get()); });
+        } else {
+            cv_.paint(mk, g().stroke, alpha, g().clip.get());
+        }
+    }
+
+    void dash_polyline(Stroker &sk, std::span<const Pt> sp, bool closed, const StrokeStyle &ss,
+                       const std::vector<double> &dash, double total) {
+        std::vector<Pt> pts(sp.begin(), sp.end());
+        if (closed && !pts.empty()) pts.push_back(pts.front());
+        size_t di = 0;
+        double left = 0;
+        // Apply the phase.
+        double ph = std::fmod(ss.phase, total);
+        if (ph < 0) ph += total;
+        std::vector<double> d = dash;
+        if (d.size() % 2 == 1) d.insert(d.end(), dash.begin(), dash.end());
+        while (ph > 0 && d[di] <= ph) { ph -= d[di]; di = (di + 1) % d.size(); }
+        left = d[di] - ph;
+        bool on = di % 2 == 0;
+        std::vector<Pt> run;
+        if (on && !pts.empty()) run.push_back(pts[0]);
+        u64 pieces = 0;
+        for (size_t i = 0; i + 1 < pts.size(); i++) {
+            Pt a = pts[i], b = pts[i + 1];
+            double len = std::hypot(b.x - a.x, b.y - a.y), pos = 0;
+            while (len - pos > left) {
+                pos += left;
+                double t = pos / len;
+                Pt c{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
+                if (on) {
+                    run.push_back(c);
+                    sk.polyline(run, false, ss);
+                    run.clear();
+                } else {
+                    run.push_back(c);
+                }
+                on = !on;
+                di = (di + 1) % d.size();
+                left = d[di];
+                if (++pieces > 20000000) return;  // budget: tens of millions of dashes
+            }
+            left -= len - pos;
+            if (on) run.push_back(b);
+        }
+        if (on && run.size() > 1) sk.polyline(run, false, ss);
+    }
+
+    void apply_clip() {
+        if (pending_clip_ < 0) return;
+        stats.clips++;
+        if (nested_) {
+            flatten(path_, g().ctm, 0.01, scratch_);
+            if (!nested_->clip(scratch_)) nested_abort_ = true;
+            pending_clip_ = -1;
+            return;
+        }
+        flatten(path_, g().ctm, tol(), scratch_);
+        SpanMask m = rasterize(scratch_, pending_clip_ ? Rule::EvenOdd : Rule::NonZero, cv_.w, cv_.h);
+        auto nm = std::make_shared<SpanMask>(g().clip ? intersect(*g().clip, m) : std::move(m));
+        g().clip = std::move(nm);
+        pending_clip_ = -1;
+    }
+
+    void end_path() {
+        apply_clip();
+        path_.clear();
+    }
+
+    // ------------------------------------------------------------------------------------------ text
+
+    std::shared_ptr<Type1Font> standard_font(const std::string &stem, std::unordered_map<std::string, double> *afm) {
+        // The URW base-35 clones (.t1 + .afm): $PARROCHA_FONTS, the directory fixed at build time
+        // (PARROCHA_FETCH_FONTS / PARROCHA_FONT_DIR), then the usual Linux and Homebrew places.
+        static const std::string dir = [] {
+            if (const char *e = getenv("PARROCHA_FONTS")) return std::string(e);
+            const char *cands[] = {
+#ifdef PARROCHA_FONT_DIR
+                PARROCHA_FONT_DIR,
+#endif
+                "/usr/share/fonts/type1/urw-base35", "/usr/share/fonts/urw-base35", "/usr/local/share/fonts/urw-base35",
+                "/opt/homebrew/share/fonts/urw-base35"};
+            for (const char *c : cands) {
+                std::string probe = std::string(c) + "/NimbusSans-Regular.t1";
+                if (FILE *fp = fopen(probe.c_str(), "rb")) { fclose(fp); return std::string(c); }
+            }
+            return std::string(cands[0]);
+        }();
+        if (afm) *afm = load_afm(dir + "/" + stem + ".afm");
+        auto it = std_fonts_.find(stem);
+        if (it != std_fonts_.end()) return it->second;
+        std::shared_ptr<Type1Font> f;
+        if (FILE *fp = fopen((dir + "/" + stem + ".t1").c_str(), "rb")) {
+            std::vector<u8> buf;
+            u8 tmp[65536];
+            size_t k;
+            while ((k = fread(tmp, 1, sizeof tmp, fp)) > 0) buf.insert(buf.end(), tmp, tmp + k);
+            fclose(fp);
+            auto r = Type1Font::load(Bytes{buf.data(), buf.size()});
+            if (r) f = std::shared_ptr<Type1Font>(std::move(*r));
+        }
+        std_fonts_[stem] = f;
+        return f;
+    }
+
+    // Glyph name → Unicode for simple TrueType fonts (single characters, uniXXXX, uXXXX, the WinAnsi names).
+    static u32 glyph_unicode(const std::string &n) {
+        if (n.size() == 1) return u8(n[0]);
+        auto hex = [](std::string_view h) -> u32 {
+            if (h.empty() || h.size() > 6) return 0;
+            u32 v = 0;
+            for (char ch : h) {
+                int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : -1;
+                if (d < 0) return 0;
+                v = v * 16 + u32(d);
+            }
+            return v;
+        };
+        if (n.size() == 7 && n.compare(0, 3, "uni") == 0) return hex(std::string_view(n).substr(3));
+        if (n.size() >= 5 && n.size() <= 7 && n[0] == 'u') return hex(std::string_view(n).substr(1));
+        static const std::unordered_map<std::string, u32> table = [] {
+            std::unordered_map<std::string, u32> t;
+            for (int c = 32; c < 256; c++) {
+                if (c >= 127 && c < 160) continue;
+                if (const char *nm = win_ansi_name(c)) t.emplace(nm, u32(c));
+            }
+            return t;
+        }();
+        auto it = table.find(n);
+        return it == table.end() ? 0 : it->second;
+    }
+
+    // Type0 (composite) font: one descendant CIDFont with an embedded TrueType or CFF program. Codes are two
+    // bytes (Identity-H/V and other 2-byte CMaps read as CID = code).
+    Result<bool> load_type0(const Obj &fd, FontEntry &fe) {
+        fe.cid = true;
+        TRY(dfa, doc_.get(fd, st_.intern("DescendantFonts")));
+        if (!dfa.is(Kind::Array) || dfa.a < 1) return true;
+        TRY(cf, doc_.resolve(st_.array(dfa)[0]));
+        if (!cf.is(Kind::Dict)) return true;
+        TRY(dwo, doc_.get(cf, st_.intern("DW")));
+        if (dwo.is_num()) fe.dw = dwo.num() / 1000.0;
+        TRY(wo, doc_.get(cf, st_.intern("W")));
+        if (wo.is(Kind::Array)) {
+            auto w = st_.array(wo);
+            for (size_t i = 0; i + 1 < w.size();) {
+                TRY(a0, doc_.resolve(w[i]));
+                TRY(a1, doc_.resolve(w[i + 1]));
+                if (!a0.is_num()) break;
+                u32 first = u32(std::max(0.0, a0.num()));
+                if (a1.is(Kind::Array)) {
+                    auto ws = st_.array(a1);
+                    for (size_t k = 0; k < ws.size() && k < 65536; k++) {
+                        TRY(wv, doc_.resolve(ws[k]));
+                        if (wv.is_num()) fe.cidw[first + u32(k)] = wv.num() / 1000.0;
+                    }
+                    i += 2;
+                } else if (i + 2 < w.size()) {
+                    TRY(a2, doc_.resolve(w[i + 2]));
+                    if (!a1.is_num() || !a2.is_num()) break;
+                    u32 last = u32(std::max(0.0, a1.num()));
+                    for (u32 c = first; c <= last && c - first < 65536; c++) fe.cidw[c] = a2.num() / 1000.0;
+                    i += 3;
+                } else break;
+            }
+        }
+        TRY(c2g, doc_.get(cf, st_.intern("CIDToGIDMap")));
+        if (c2g.is(Kind::Stream))
+            if (auto data = doc_.stream_data(c2g)) {
+                fe.cid2gid.resize(data->size() / 2);
+                for (size_t i = 0; i < fe.cid2gid.size(); i++) fe.cid2gid[i] = u16((*data)[2 * i] << 8 | (*data)[2 * i + 1]);
+            }
+        TRY(desc, doc_.get(cf, st_.intern("FontDescriptor")));
+        if (!desc.is(Kind::Dict)) return true;
+        TRY(ff2, doc_.get(desc, st_.intern("FontFile2")));
+        if (ff2.is(Kind::Stream))
+            if (auto data = doc_.stream_data(ff2)) {
+                auto r = TrueTypeFont::load(Bytes{data->data(), data->size()});
+                if (r) fe.tt = std::shared_ptr<TrueTypeFont>(std::move(*r));
+            }
+        TRY(ff3, doc_.get(desc, st_.intern("FontFile3")));
+        if (!fe.tt && ff3.is(Kind::Stream))
+            if (auto data = doc_.stream_data(ff3)) {
+                auto r = CffFont::load(Bytes{data->data(), data->size()});
+                if (r) fe.cff = std::shared_ptr<CffFont>(std::move(*r));
+            }
+        return true;
+    }
+
+    Result<FontEntry *> load_font(const Obj &fd) {
+        u64 key = fd.u;
+        if (auto it = fonts_.find(key); it != fonts_.end()) return it->second.get();
+        auto fe = std::make_unique<FontEntry>();
+        for (double &w : fe->widths) w = -1;
+        auto name_of = [&](const Obj &o) { return o.is(Kind::Name) ? std::string(st_.name_str(o.a)) : std::string(); };
+        TRY(sub, doc_.get(fd, st_.intern("Subtype")));
+        TRY(base, doc_.get(fd, st_.intern("BaseFont")));
+        std::string subtype = name_of(sub), basefont = name_of(base);
+        std::unordered_map<std::string, double> afm;
+        bool embedded = false, tt_symbolic = false;
+        if (subtype == "Type1" || subtype == "MMType1") {
+            TRY(desc, doc_.get(fd, st_.intern("FontDescriptor")));
+            if (desc.is(Kind::Dict)) {
+                TRY(ff, doc_.get(desc, st_.intern("FontFile")));
+                if (ff.is(Kind::Stream)) {
+                    embedded = true;
+                    if (auto data = doc_.stream_data(ff)) {
+                        auto r = Type1Font::load(Bytes{data->data(), data->size()});
+                        if (r) fe->t1 = std::shared_ptr<Type1Font>(std::move(*r));
+                    }
+                }
+                TRY(ff3, doc_.get(desc, st_.intern("FontFile3")));
+                if (!fe->t1 && ff3.is(Kind::Stream)) {
+                    embedded = true;
+                    if (auto data = doc_.stream_data(ff3)) {
+                        auto r = CffFont::load(Bytes{data->data(), data->size()});
+                        if (r) fe->cff = std::shared_ptr<CffFont>(std::move(*r));
+                    }
+                }
+            }
+            if (!embedded) {
+                std::string stem = standard14_file(basefont);
+                if (!stem.empty()) fe->t1 = standard_font(stem, &afm);
+            }
+        } else if (subtype == "Type3") {
+            fe->t3 = true;
+            TRY(fmo, doc_.get(fd, st_.intern("FontMatrix")));
+            if (fmo.is(Kind::Array) && fmo.a == 6)
+                for (int i = 0; i < 6; i++) { TRY(x, doc_.resolve(st_.array(fmo)[size_t(i)])); fe->t3m[i] = x.num(); }
+            TRY(cp, doc_.get(fd, st_.intern("CharProcs")));
+            fe->t3procs = cp;
+            TRY(r3, doc_.get(fd, st_.intern("Resources")));
+            fe->t3res = r3;
+        } else if (subtype == "Type0") {
+            TRYV(load_type0(fd, *fe));
+            FontEntry *r0 = fe.get();
+            fonts_[key] = std::move(fe);
+            return r0;
+        } else if (subtype == "TrueType") {
+            // Non-embedded TrueType with a standard name (Arial, Times New Roman...) maps to the URW clones.
+            TRY(desc, doc_.get(fd, st_.intern("FontDescriptor")));
+            bool has_file = false;
+            if (desc.is(Kind::Dict)) {
+                TRY(ff2, doc_.get(desc, st_.intern("FontFile2")));
+                has_file = !ff2.is(Kind::Null);
+                if (ff2.is(Kind::Stream))
+                    if (auto data = doc_.stream_data(ff2)) {
+                        auto r = TrueTypeFont::load(Bytes{data->data(), data->size()});
+                        if (r) { fe->tt = std::shared_ptr<TrueTypeFont>(std::move(*r)); embedded = true; }
+                    }
+                TRY(ff3, doc_.get(desc, st_.intern("FontFile3")));  // OpenType/CFF under a TrueType dict
+                if (!fe->tt && ff3.is(Kind::Stream))
+                    if (auto data = doc_.stream_data(ff3)) {
+                        auto r = CffFont::load(Bytes{data->data(), data->size()});
+                        if (r) { fe->cff = std::shared_ptr<CffFont>(std::move(*r)); embedded = true; has_file = true; }
+                    }
+                TRY(fl, doc_.get(desc, st_.intern("Flags")));
+                if (fl.is_num()) tt_symbolic = (i64(fl.num()) & 4) != 0;
+            }
+            if (!has_file) {
+                std::string stem = standard14_file(basefont);
+                if (!stem.empty()) fe->t1 = standard_font(stem, &afm);
+            }
+        }
+        // Encoding: base table, then /Differences.
+        bool symbolic = basefont.find("Symbol") != std::string::npos || basefont.find("Dingbats") != std::string::npos;
+        TRY(enc, doc_.get(fd, st_.intern("Encoding")));
+        Obj base_enc = enc, diffs;
+        if (enc.is(Kind::Dict)) {
+            TRY(be, doc_.get(enc, st_.intern("BaseEncoding")));
+            base_enc = be;
+            TRY(d, doc_.get(enc, st_.intern("Differences")));
+            diffs = d;
+        }
+        std::string ben = name_of(base_enc);
+        for (int c = 0; c < 256; c++) {
+            const char *n = nullptr;
+            if (ben == "WinAnsiEncoding") n = win_ansi_name(c);
+            else if (ben == "StandardEncoding" || ben == "MacRomanEncoding") n = standard_name(c);
+            if (n) fe->names[c] = n;
+            else if (fe->t1 && (embedded || symbolic || ben.empty())) fe->names[c] = fe->t1->builtin_name(c);
+            else if (fe->cff && (embedded || symbolic || ben.empty())) fe->names[c] = fe->cff->builtin_name(c);
+        }
+        if (diffs.is(Kind::Array)) {
+            int code = 0;
+            for (const Obj &o : st_.array(diffs)) {
+                if (o.is_num()) code = int(o.num());
+                else if (o.is(Kind::Name) && code >= 0 && code < 256) fe->names[code++] = std::string(st_.name_str(o.a));
+            }
+        }
+        if (fe->tt) {
+            TrueTypeFont &T = *fe->tt;
+            bool u31 = T.has_cmap(3, 1), u30 = T.has_cmap(3, 0), m10 = T.has_cmap(1, 0);
+            for (int c = 0; c < 256; c++) {
+                u32 g = 0;
+                if (!tt_symbolic && u31) {
+                    u32 uc = fe->names[c].empty() ? (ben.empty() ? u32(c) : 0) : glyph_unicode(fe->names[c]);
+                    if (uc) g = T.cmap(3, 1, uc);
+                }
+                if (!g && u30)
+                    for (u32 base : {0u, 0xF000u, 0xF100u, 0xF200u})
+                        if ((g = T.cmap(3, 0, base + u32(c)))) break;
+                if (!g && m10) g = T.cmap(1, 0, u32(c));
+                if (!g && u31 && tt_symbolic) g = T.cmap(3, 1, u32(c));
+                if (!g && !u31 && !u30 && !m10 && u32(c) < T.num_glyphs()) g = u32(c);
+                fe->gid[c] = g;
+                if (g && fe->names[c].empty()) fe->names[c] = "#";  // drawable code without a glyph name
+            }
+        }
+        TRY(fc, doc_.get(fd, st_.intern("FirstChar")));
+        TRY(wa, doc_.get(fd, st_.intern("Widths")));
+        if (wa.is(Kind::Array)) {
+            int first = fc.is_num() ? int(fc.num()) : 0;
+            auto ws = st_.array(wa);
+            for (size_t i = 0; i < ws.size(); i++) {
+                int c = first + int(i);
+                if (c < 0 || c > 255) continue;
+                auto w = doc_.resolve(ws[i]);
+                if (w && w->is_num()) fe->widths[c] = fe->t3 ? w->num() * fe->t3m[0] : w->num() / 1000.0;
+            }
+        }
+        for (int c = 0; c < 256; c++) {
+            if (fe->widths[c] >= 0) continue;
+            fe->widths[c] = 0;
+            if (fe->names[c].empty()) continue;
+            if (auto it = afm.find(fe->names[c]); it != afm.end()) fe->widths[c] = it->second / 1000.0;
+            else if (fe->t1) {
+                // TODO: the glyph_for fallback only runs for Type 1 fonts whose glyph is missing (as first written,
+                // by a dangling else); fonts without a Type 1 program probably want it too: test before changing.
+                if (const GlyphPath *gp = fe->t1->glyph(fe->names[c])) fe->widths[c] = gp->width * fe->t1->matrix[0];
+                else if (const GlyphPath *gp = fe->glyph_for((unsigned char)c)) fe->widths[c] = gp->width * fe->fm()[0];
+            }
+        }
+        FontEntry *r = fe.get();
+        fonts_[key] = std::move(fe);
+        return r;
+    }
+
+    // Shows one string: glyph outlines go into one path, filled once (opaque same-colour glyphs paint the same
+    // pixels as glyph-by-glyph painting, up to anti-aliasing at overlaps).
+    void show_text(const std::string &str) {
+        if (oc_hidden_) return;
+        GState &G = g();
+        FontEntry *fe = G.font;
+        if (!fe) { stats.skipped++; return; }
+        if (fe->t3) { show_text_t3(fe, str); return; }
+        if (fe->cid) { show_text_cid(fe, str); return; }
+        bool ink = fe->outline() && G.tr != 3 && G.tr != 7;
+        const double *fm = fe->fm();
+        Mat trm0{G.tfs * G.th, 0, 0, G.tfs, 0, G.rise};
+        Path saved;
+        std::swap(saved, path_);
+        double W = cv_.w, H = cv_.h;
+        const bool dust_ok = !no_dust_ && (G.tr == 0 || G.tr == 4) && !G.fill_pattern && !nested_;
+        // Fast path for strings of dust glyphs. Within one string the glyphs differ only by a translation X along
+        // the baseline in text space, so the device origin and the dust matrix are those of X = 0 shifted by
+        // X·(M0.a, M0.b), M0 = Tm·CTM; the glyph size (em) is the same for all of them. Same arithmetic as the
+        // general loop up to rounding of the composed matrices.
+        if (ink && dust_ok && !trace_glyphs_ && !getenv_nofastdust_) {
+            const Mat M0 = tm_.then(G.ctm);
+            const Mat dev0 = trm0.then(M0);
+            const double em = dev0.expansion();
+            if (std::isfinite(em) && em > 0.05 && em < 0.5) {
+                const Mat D0 = Mat{fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]}.then(trm0).then(M0);
+                const Pt o0 = dev0.apply({0, 0});
+                const double r = 2 * em + 2;
+                double X = 0;
+                for (unsigned char ch : str) {
+                    const double ox = o0.x + X * M0.a, oy = o0.y + X * M0.b;
+                    if (ox > -r && oy > -r && ox < W + r && oy < H + r && !fe->names[ch].empty()) {
+                        if (const GlyphPath *gp = fe->glyph_for(ch)) {
+                            if (!fe->dust_have[ch]) {
+                                const GlyphDust &gd = glyph_dust(gp);
+                                fe->dust_area[ch] = gd.area;
+                                fe->dust_cx[ch] = gd.cx;
+                                fe->dust_cy[ch] = gd.cy;
+                                fe->dust_have[ch] = true;
+                            }
+                            Mat Dk = D0;
+                            Dk.e += X * M0.a;
+                            Dk.f += X * M0.b;
+                            (void)paint_glyph_dust(GlyphDust{fe->dust_area[ch], fe->dust_cx[ch], fe->dust_cy[ch]}, Dk, em);
+                        }
+                    }
+                    double tx = (fe->widths[ch] * G.tfs + G.tc + (ch == 32 ? G.tw : 0)) * G.th;
+                    X += tx;
+                    tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+                }
+                path_ = std::move(saved);
+                return;
+            }
+        }
+        for (unsigned char ch : str) {
+            Mat trm = trm0.then(tm_);
+            if (ink) {
+                Mat dev = trm.then(G.ctm);
+                double em = dev.expansion();
+                Pt o = dev.apply({0, 0});
+                double r = 2 * em + 2;
+                bool visible = std::isfinite(em) && em > 0.05 && o.x > -r && o.y > -r && o.x < W + r && o.y < H + r;
+                if (visible && !fe->names[ch].empty()) {
+                    if (trace_glyphs_) {
+                        static u64 hist[8];
+                        static bool reg = [] { atexit([] { fprintf(stderr, "glyph em px: <0.5 %llu, <1 %llu, <2 %llu, <4 %llu, <8 %llu, <16 %llu, <64 %llu, >=64 %llu\n",
+                            (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3], (unsigned long long)hist[4], (unsigned long long)hist[5], (unsigned long long)hist[6], (unsigned long long)hist[7]); }); return true; }();
+                        (void)reg;
+                        hist[em < 0.5 ? 0 : em < 1 ? 1 : em < 2 ? 2 : em < 4 ? 3 : em < 8 ? 4 : em < 16 ? 5 : em < 64 ? 6 : 7]++;
+                    }
+                    if (const GlyphPath *gp = fe->glyph_for(ch)) {
+                        Mat gm = Mat{fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]}.then(trm);
+                        // LOD "glyph dust": a glyph under half a pixel is its ink area, spread as a box of side
+                        // em/2 around its ink centroid (the expectation of point-sampled coverage).
+                        if (em < 0.5 && dust_ok) {
+                            if (!fe->dust_have[ch]) {
+                                const GlyphDust &gd = glyph_dust(gp);
+                                fe->dust_area[ch] = gd.area;
+                                fe->dust_cx[ch] = gd.cx;
+                                fe->dust_cy[ch] = gd.cy;
+                                fe->dust_have[ch] = true;
+                            }
+                        }
+                        if (em < 0.5 && dust_ok && paint_glyph_dust(GlyphDust{fe->dust_area[ch], fe->dust_cx[ch], fe->dust_cy[ch]}, gm.then(G.ctm), em)) {
+                            double tx0 = (fe->widths[ch] * G.tfs + G.tc + (ch == 32 ? G.tw : 0)) * G.th;
+                            tm_ = Mat{1, 0, 0, 1, tx0, 0}.then(tm_);
+                            continue;
+                        }
+                        bool chords = em * 0.25 < tol();
+                        const float *pp = gp->pts.data();
+                        for (u8 v : gp->verbs) {
+                            switch (v) {
+                            case 0: path_.move(gm.apply({pp[0], pp[1]})); pp += 2; break;
+                            case 1: path_.line(gm.apply({pp[0], pp[1]})); pp += 2; break;
+                            case 2:
+                                // A glyph curve bulges at most ~em/4 from its chord: under the flattening tolerance
+                                // for glyphs below 0.8 px the chord is the flattened curve.
+                                if (chords) path_.line(gm.apply({pp[4], pp[5]}));
+                                else path_.cubic(gm.apply({pp[0], pp[1]}), gm.apply({pp[2], pp[3]}), gm.apply({pp[4], pp[5]}));
+                                pp += 6;
+                                break;
+                            default: path_.close(); break;
+                            }
+                        }
+                    }
+                }
+            }
+            double tx = (fe->widths[ch] * G.tfs + G.tc + (ch == 32 ? G.tw : 0)) * G.th;
+            tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+        }
+        if (!path_.verbs.empty()) {
+            Mat ctm = G.ctm;
+            (void)ctm;
+            bool f = G.tr == 0 || G.tr == 2 || G.tr == 4 || G.tr == 6;
+            if (f && !G.fill_pattern) batch_text_fill();
+            else if (f) fill(Rule::NonZero);
+            if (G.tr == 1 || G.tr == 2 || G.tr == 5 || G.tr == 6) stroke();
+        }
+        path_ = std::move(saved);
+    }
+
+
+    // Composite-font text: 2-byte codes = CIDs; glyph outlines into one path, filled once (like show_text).
+    void show_text_cid(FontEntry *fe, const std::string &str) {
+        GState &G = g();
+        bool ink = fe->outline() && G.tr != 3 && G.tr != 7;
+        const double *fm = fe->fm();
+        Mat trm0{G.tfs * G.th, 0, 0, G.tfs, 0, G.rise};
+        Path saved;
+        std::swap(saved, path_);
+        double W = cv_.w, H = cv_.h;
+        for (size_t i = 0; i + 1 < str.size() + 1; i += 2) {
+            u32 c = i + 1 < str.size() ? (u32(u8(str[i])) << 8 | u8(str[i + 1])) : u8(str[i]);
+            Mat trm = trm0.then(tm_);
+            if (ink) {
+                Mat dev = trm.then(G.ctm);
+                double em = dev.expansion();
+                Pt o = dev.apply({0, 0});
+                double r = 2 * em + 2;
+                if (std::isfinite(em) && em > 0.05 && o.x > -r && o.y > -r && o.x < W + r && o.y < H + r)
+                    if (const GlyphPath *gp = fe->glyph_cid(c)) {
+                        Mat gm = Mat{fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]}.then(trm);
+                        const float *pp = gp->pts.data();
+                        for (u8 v : gp->verbs) {
+                            switch (v) {
+                            case 0: path_.move(gm.apply({pp[0], pp[1]})); pp += 2; break;
+                            case 1: path_.line(gm.apply({pp[0], pp[1]})); pp += 2; break;
+                            case 2: path_.cubic(gm.apply({pp[0], pp[1]}), gm.apply({pp[2], pp[3]}), gm.apply({pp[4], pp[5]})); pp += 6; break;
+                            default: path_.close(); break;
+                            }
+                        }
+                    }
+            }
+            double tx = (fe->cid_width(c) * G.tfs + G.tc) * G.th;
+            tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+        }
+        if (!path_.verbs.empty()) {
+            bool f = G.tr == 0 || G.tr == 2 || G.tr == 4 || G.tr == 6;
+            if (f && !G.fill_pattern) batch_text_fill();
+            else if (f) fill(Rule::NonZero);
+            if (G.tr == 1 || G.tr == 2 || G.tr == 5 || G.tr == 6) stroke();
+        }
+        path_ = std::move(saved);
+    }
+
+    // Type 3 text: each glyph's CharProc runs as a content stream under FontMatrix × text rendering matrix.
+    int t3_depth_ = 0;
+    void show_text_t3(FontEntry *fe, const std::string &str) {
+        flush_text();
+        const bool draw = g().tr != 3 && g().tr != 7 && fe->t3procs.is(Kind::Dict) && t3_depth_ < 8;
+        for (unsigned char ch : str) {
+            GState &G = g();
+            Mat trm = Mat{G.tfs * G.th, 0, 0, G.tfs, 0, G.rise}.then(tm_);
+            if (draw && !fe->names[ch].empty()) {
+                auto proc = doc_.get(fe->t3procs, st_.intern(fe->names[ch]));
+                if (proc && proc->is(Kind::Stream)) {
+                    if (auto data = doc_.stream_data(*proc)) {
+                        Mat saved_tm = tm_, saved_tlm = tlm_;
+                        Mat gctm = Mat{fe->t3m[0], fe->t3m[1], fe->t3m[2], fe->t3m[3], fe->t3m[4], fe->t3m[5]}.then(trm).then(G.ctm);
+                        GState copy = G;
+                        gs_.push_back(std::move(copy));
+                        g().ctm = gctm;
+                        Path saved;
+                        std::swap(saved, path_);
+                        t3_depth_++;
+                        (void)run(Bytes{data->data(), data->size()}, fe->t3res, 32);
+                        t3_depth_--;
+                        path_ = std::move(saved);
+                        gs_.pop_back();
+                        tm_ = saved_tm;
+                        tlm_ = saved_tlm;
+                    }
+                }
+            }
+            double tx = (fe->widths[ch] * g().tfs + g().tc + (ch == 32 ? g().tw : 0)) * g().th;
+            tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+        }
+    }
+
+    // ---- glyph dust (LOD for glyphs under half a pixel)
+    struct GlyphDust { double area = 0, cx = 0, cy = 0; };
+    std::unordered_map<const GlyphPath *, GlyphDust> dust_;
+    const bool no_dust_ = getenv("PARROCHA_NODUST") != nullptr;
+    const bool getenv_nofastdust_ = getenv("PARROCHA_NOFASTDUST") != nullptr;
+    const GlyphDust &glyph_dust(const GlyphPath *gp) {
+        auto it = dust_.find(gp);
+        if (it != dust_.end()) return it->second;
+        double A = 0, CX = 0, CY = 0;
+        Pt cur{}, start{};
+        auto seg = [&](Pt a, Pt b) {
+            double cr = a.x * b.y - b.x * a.y;
+            A += cr;
+            CX += (a.x + b.x) * cr;
+            CY += (a.y + b.y) * cr;
+        };
+        const float *pp = gp->pts.data();
+        for (u8 v : gp->verbs) {
+            switch (v) {
+            case 0:
+                seg(cur, start);
+                cur = start = {pp[0], pp[1]};
+                pp += 2;
+                break;
+            case 1: {
+                Pt b{pp[0], pp[1]};
+                seg(cur, b);
+                cur = b;
+                pp += 2;
+                break;
+            }
+            case 2: {
+                Pt p1{pp[0], pp[1]}, p2{pp[2], pp[3]}, p3{pp[4], pp[5]}, p0 = cur;
+                for (int k = 1; k <= 16; k++) {
+                    double t = k / 16.0, u = 1 - t;
+                    Pt q{u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
+                         u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y};
+                    seg(cur, q);
+                    cur = q;
+                }
+                pp += 6;
+                break;
+            }
+            default:
+                seg(cur, start);
+                cur = start;
+                break;
+            }
+        }
+        seg(cur, start);
+        GlyphDust d;
+        d.area = std::fabs(A) * 0.5;
+        if (std::fabs(A) > 1e-12) { d.cx = CX / (3 * A); d.cy = CY / (3 * A); }
+        return dust_.emplace(gp, d).first->second;
+    }
+    // One sub-pixel glyph as a b×b box at (x0, y0) with density inv: up to 2×2 pixels.
+    static void dust_cover(Canvas &cv, const SpanMask *clip, double bx0, double by0, double b, double inv, const float col[3], float alpha) {
+        int ix0 = int(std::floor(bx0)), iy0 = int(std::floor(by0));
+        for (int yy = iy0; yy <= iy0 + 1; yy++) {
+            double oy = std::min(by0 + b, double(yy + 1)) - std::max(by0, double(yy));
+            if (oy <= 0 || yy < 0 || yy >= cv.h) continue;
+            Span sp[2];
+            int ns = 0;
+            for (int xx = ix0; xx <= ix0 + 1; xx++) {
+                double ox = std::min(bx0 + b, double(xx + 1)) - std::max(bx0, double(xx));
+                if (ox <= 0 || xx < 0 || xx >= cv.w) continue;
+                float cov = float(std::min(1.0, ox * oy * inv));
+                if (clip) {
+                    if (yy < clip->y0 || yy >= clip->y0 + clip->h) continue;
+                    float ca = 0;
+                    for (const Span &cs : clip->at_row(yy))
+                        if (xx >= cs.x0 && xx < cs.x1) { ca = cs.a; break; }
+                    cov *= ca;
+                }
+                if (cov > 0) sp[ns++] = Span{xx, xx + 1, cov};
+            }
+            if (ns) cv.paint_spans(yy, std::span<const Span>(sp, size_t(ns)), col, alpha);
+        }
+    }
+    bool paint_glyph_dust(const GlyphDust &d, const Mat &full, double em) {
+        double a = d.area * std::fabs(full.det());
+        if (!(a >= 0) || !std::isfinite(a)) return false;
+        if (a <= 0) return true;
+        const GState &G = g();
+        // Keep painting order: a pending text batch of another colour goes first.
+        bool same = tb_.active && tb_.alpha == G.fa && tb_.clip == G.clip && tb_.col[0] == G.fill[0] &&
+                    tb_.col[1] == G.fill[1] && tb_.col[2] == G.fill[2];
+        if (tb_.active && !same) flush_text();
+        Pt c = full.apply({d.cx, d.cy});
+        double b = std::max(0.05, em * 0.5);
+        double bx0 = c.x - b / 2, by0 = c.y - b / 2;
+        double inv = std::min(1.0, a) / (b * b);
+        if (painter_) {  // coverage, clip and paint happen on the painter
+            defer_gdust(GDustRec{bx0, by0, b, inv}, G.fill, G.fa, G.clip);
+            return true;
+        }
+        dust_cover(cv_, G.clip.get(), bx0, by0, b, inv, G.fill, G.fa);
+        return true;
+    }
+
+    Result<Obj> resource(const Obj &res, const char *cat, Bytes name) {
+        if (!res.is(Kind::Dict)) return Obj::null();
+        TRY(c, doc_.get(res, st_.intern(cat)));
+        if (!c.is(Kind::Dict)) return Obj::null();
+        return doc_.resolve(st_.get(c, st_.intern(decode_name(name))));
+    }
+
+    void set_color(bool stroke_side, const double *v, int n) {
+        float *dst = stroke_side ? g().stroke : g().fill;
+        int want = stroke_side ? g().stroke_n : g().fill_n;
+        const ColorConv *cv = (stroke_side ? g().stroke_conv : g().fill_conv).get();
+        if (n < want || want < 1) return;
+        if (cv) cv->rgb(v + (n - want), dst);
+        else to_rgb(v + (n - want), want, dst);
+    }
+    // Device colour operators (g, rg, k and stroking forms) select a device space.
+    void device_color(bool stroke_side, int n, const double *v, int nn) {
+        (stroke_side ? g().stroke_n : g().fill_n) = n;
+        (stroke_side ? g().stroke_pattern : g().fill_pattern) = false;
+        (stroke_side ? g().stroke_conv : g().fill_conv).reset();
+        set_color(stroke_side, v, nn);
+    }
+
+    std::unordered_map<u64, std::shared_ptr<SpanMask>> smask_cache_;
+    // Optional content (§8.11): marked-content stack; painting is suppressed while inside an OFF group.
+    std::vector<bool> mc_;
+    int oc_hidden_ = 0;
+    bool oc_loaded_ = false, oc_base_off_ = false;
+    std::unordered_set<i64> oc_off_set_, oc_on_set_;
+    bool ocg_off(const Obj &ref) {
+        if (!oc_loaded_) {
+            oc_loaded_ = true;
+            auto ocp = doc_.get(doc_.root(), st_.intern("OCProperties"));
+            if (ocp && ocp->is(Kind::Dict)) {
+                auto d = doc_.get(*ocp, st_.intern("D"));
+                if (d && d->is(Kind::Dict)) {
+                    auto bs = doc_.get(*d, st_.intern("BaseState"));
+                    oc_base_off_ = bs && bs->is(Kind::Name) && st_.name_str(bs->a) == "OFF";
+                    for (const char *k : {"OFF", "ON"}) {
+                        auto a = doc_.get(*d, st_.intern(k));
+                        if (a && a->is(Kind::Array))
+                            for (const Obj &e : st_.array(*a))
+                                if (e.is(Kind::Ref)) (k[1] == 'F' ? oc_off_set_ : oc_on_set_).insert(e.i);
+                    }
+                }
+            }
+        }
+        if (!ref.is(Kind::Ref)) return false;
+        if (oc_off_set_.count(ref.i)) return true;
+        return oc_base_off_ && !oc_on_set_.count(ref.i);
+    }
+    // A /Properties entry naming an OCG, or an OCMD (visible when any of its OCGs is on: /P AnyOn).
+    bool oc_off(const Obj &res, Bytes name) {
+        if (!res.is(Kind::Dict)) return false;
+        auto pr = doc_.get(res, st_.intern("Properties"));
+        if (!pr || !pr->is(Kind::Dict)) return false;
+        Obj ref = st_.get(*pr, st_.intern(decode_name(name)));
+        auto o = doc_.resolve(ref);
+        if (!o || !o->is(Kind::Dict)) return false;
+        auto ty = doc_.get(*o, st_.intern("Type"));
+        if (ty && ty->is(Kind::Name) && st_.name_str(ty->a) == "OCMD") {
+            Obj gs = st_.get(*o, st_.intern("OCGs"));
+            if (gs.is(Kind::Ref)) return ocg_off(gs);
+            auto ga = doc_.resolve(gs);
+            if (!ga || !ga->is(Kind::Array) || ga->a == 0) return false;
+            for (const Obj &e : st_.array(*ga)) if (!ocg_off(e)) return false;
+            return true;
+        }
+        return ocg_off(ref);
+    }
+
+    // Named colour spaces resolved once per (resource dictionary, name).
+    std::unordered_map<std::string, CSInfo> cs_cache_;
+    const bool trace_glyphs_ = getenv("PARROCHA_TRAZA") != nullptr;
+    SpanMask small_m_;
+    std::unordered_map<std::string, FontEntry *> font_cache_;
+    const bool op_prof_ = getenv("PARROCHA_OPPROF") != nullptr;
+    std::string prof_prev_;
+    u64 prof_t_ = 0;
+    std::unordered_map<std::string, std::pair<u64, u64>> prof_;
+    u64 lex_cyc_ = 0, rect_hits_ = 0;
+    int rect_miss_print_ = 0;
+    void dump_prof() {
+        if (!op_prof_) return;
+        fprintf(stderr, "lexer: %.0fM cycles, rect fast path %llu\n", double(lex_cyc_) / 1e6, (unsigned long long)rect_hits_);
+        std::vector<std::pair<std::string, std::pair<u64, u64>>> v(prof_.begin(), prof_.end());
+        std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second.first > b.second.first; });
+        u64 tot = 0;
+        for (auto &e : v) tot += e.second.first;
+        for (size_t i = 0; i < v.size() && i < 14; i++)
+            fprintf(stderr, "op %-4s %6.1f%%  %10llu calls  %8.0f cyc/call\n", v[i].first.c_str(), 100.0 * double(v[i].second.first) / double(tot),
+                    (unsigned long long)v[i].second.second, double(v[i].second.first) / double(v[i].second.second));
+    }
+    const bool small_off_ = getenv("PARROCHA_NOSMALL") != nullptr;
+    const bool getenv_nobm_ = getenv("PARROCHA_NOBM") != nullptr;
+    static std::string cs_key(const Obj &res, std::string_view nm) {
+        std::string k(sizeof(u64) + sizeof(u32) + 1, '\0');
+        std::memcpy(k.data(), &res.u, sizeof(u64));
+        std::memcpy(k.data() + sizeof(u64), &res.a, sizeof(u32));
+        k[sizeof(u64) + sizeof(u32)] = char(res.kind);
+        k.append(nm);
+        return k;
+    }
+    Result<bool> set_colorspace(bool stroke_side, Bytes name, const Obj &res) {
+        auto nm = name.sv();
+        CSInfo ci;
+        if (nm == "DeviceGray" || nm == "G") ci.n = 1;
+        else if (nm == "DeviceRGB" || nm == "RGB") ci.n = 3;
+        else if (nm == "DeviceCMYK" || nm == "CMYK") ci.n = 4;
+        else if (nm == "Pattern") { ci.pattern = true; ci.n = 0; }
+        else if (auto it = cs_cache_.find(cs_key(res, nm)); it != cs_cache_.end()) ci = it->second;
+        else {
+            TRY(cs, resource(res, "ColorSpace", name));
+            if (!cs.is(Kind::Null)) { TRY(c, parse_cs(cs, res)); ci = c; }
+            cs_cache_.emplace(cs_key(res, nm), ci);
+        }
+        int n = ci.pattern ? 0 : std::max(ci.n, 1);
+        float *dst = stroke_side ? g().stroke : g().fill;
+        (stroke_side ? g().stroke_n : g().fill_n) = n;
+        (stroke_side ? g().stroke_pattern : g().fill_pattern) = ci.pattern;
+        (stroke_side ? g().stroke_conv : g().fill_conv) = ci.conv;
+        dst[0] = dst[1] = dst[2] = 0;  // initial colour: black (DeviceCMYK 0 0 0 1 too)
+        if (ci.conv) ci.conv->rgb(ci.conv->init, dst);
+        return true;
+    }
+
+    // Soft mask (§11.6.5.2): the mask group is rendered at page resolution over its backdrop; its luminosity
+    // (or alpha) becomes fractional clip coverage, so every later paint in this graphics state is masked.
+    Result<bool> apply_smask(const Obj &sm, const Obj &res) {
+        TRY(so, doc_.get(sm, st_.intern("S")));
+        TRY(gf, doc_.get(sm, st_.intern("G")));
+        if (!so.is(Kind::Name) || !gf.is(Kind::Stream)) return true;
+        const bool lumin = st_.name_str(so.a) == "Luminosity";
+        u64 key = gf.u;
+        if (pc_->active.count(key) || pc_->depth >= 16) return true;
+        float bc[3] = {0, 0, 0};
+        TRY(bco, doc_.get(sm, st_.intern("BC")));
+        if (bco.is(Kind::Array)) {
+            double c[4] = {};
+            int n = std::min<int>(int(bco.a), 4);
+            for (int i = 0; i < n; i++) c[i] = st_.array(bco)[size_t(i)].num();
+            to_rgb(c, n == 1 || n == 3 || n == 4 ? n : 1, bc);
+        }
+        Mat fm;
+        TRY(mo, doc_.get(gf, st_.intern("Matrix")));
+        if (mo.is(Kind::Array) && mo.a == 6) {
+            auto a = st_.array(mo);
+            fm = {a[0].num(), a[1].num(), a[2].num(), a[3].num(), a[4].num(), a[5].num()};
+        }
+        double bb[4] = {-1e9, -1e9, 1e9, 1e9};
+        TRY(bbo, doc_.get(gf, st_.intern("BBox")));
+        if (bbo.is(Kind::Array) && bbo.a == 4) for (int i = 0; i < 4; i++) bb[i] = st_.array(bbo)[size_t(i)].num();
+        const Mat mm = fm.then(g().ctm);
+        // Cache: the same mask group under the same matrix and backdrop gives the same coverage.
+        u64 ck = key * 0x9E3779B97F4A7C15ull ^ u64(lumin);
+        auto mix = [&](double d) { u64 u; std::memcpy(&u, &d, 8); ck = (ck ^ u) * 0x100000001B3ull; };
+        for (double d : {mm.a, mm.b, mm.c, mm.d, mm.e, mm.f, double(bc[0]), double(bc[1]), double(bc[2])}) mix(d);
+        static u64 sm_calls = 0, sm_hits = 0, sm_px = 0;
+        static bool sm_reg = [] { if (getenv("PARROCHA_TRAZA")) atexit([] { fprintf(stderr, "smask: %llu calls, %llu cache hits, %llu px rendered\n", (unsigned long long)sm_calls, (unsigned long long)sm_hits, (unsigned long long)sm_px); }); return true; }();
+        (void)sm_reg;
+        sm_calls++;
+        std::shared_ptr<SpanMask> m;
+        if (auto it = smask_cache_.find(ck); it != smask_cache_.end()) { m = it->second; sm_hits++; }
+        else {
+            // Only the device box of the group's BBox is rendered: outside it the mask is the backdrop.
+            float bv = 0;
+            if (lumin) bv = 0.3f * bc[0] + 0.59f * bc[1] + 0.11f * bc[2];
+            const int qb = int(std::lround(std::clamp(bv, 0.f, 1.f) * 255));
+            int bx0 = 0, by0 = 0, bx1 = cv_.w, by1 = cv_.h;
+            if (bb[0] > -1e8) {
+                double mnx = 1e300, mny = 1e300, mxx = -1e300, mxy = -1e300;
+                for (Pt c : {Pt{bb[0], bb[1]}, Pt{bb[2], bb[1]}, Pt{bb[0], bb[3]}, Pt{bb[2], bb[3]}}) {
+                    Pt d = mm.apply(c);
+                    mnx = std::fmin(mnx, d.x); mxx = std::fmax(mxx, d.x); mny = std::fmin(mny, d.y); mxy = std::fmax(mxy, d.y);
+                }
+                if (std::isfinite(mnx) && std::isfinite(mxx) && std::isfinite(mny) && std::isfinite(mxy)) {
+                    bx0 = std::clamp(int(std::floor(mnx)), 0, cv_.w); bx1 = std::clamp(int(std::ceil(mxx)), 0, cv_.w);
+                    by0 = std::clamp(int(std::floor(mny)), 0, cv_.h); by1 = std::clamp(int(std::ceil(mxy)), 0, cv_.h);
+                }
+            }
+            const int bw = std::max(0, bx1 - bx0), bh = std::max(0, by1 - by0);
+            sm_px += u64(bw) * u64(bh);
+            std::unique_ptr<Canvas> tc;
+            if (bw > 0 && bh > 0) {
+                tc = std::make_unique<Canvas>(bw, bh, true);
+                TRY(fres, doc_.get(gf, st_.intern("Resources")));
+                auto data = doc_.stream_data(gf);
+                if (data) {
+                    pc_->active.insert(key);
+                    pc_->depth++;
+                    Interp sub(doc_, *tc, pc_, pat_base_);
+                    Mat shift{1, 0, 0, 1, -double(bx0), -double(by0)};
+                    (void)sub.run_tile(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : res, mm.then(shift), bb);
+                    pc_->depth--;
+                    pc_->active.erase(key);
+                }
+                tc->flush();
+            }
+            m = std::make_shared<SpanMask>();
+            // Outside the box the coverage is the constant backdrop value qb: a zero backdrop (the usual black
+            // for Luminosity, always for Alpha) leaves only the box rows; otherwise full rows with constant ends.
+            const int ry0 = qb == 0 ? by0 : 0, ry1 = qb == 0 ? std::max(by0, by1) : cv_.h;
+            m->y0 = ry0;
+            m->h = ry1 - ry0;
+            m->row.resize(size_t(m->h) + 1);
+            const float fb = qb >= 255 ? 1.f : float(qb) / 255.f;
+            for (int y = ry0; y < ry1; y++) {
+                m->row[size_t(y - ry0)] = u32(m->spans.size());
+                const bool in = tc && y >= by0 && y < by1;
+                if (!in) {
+                    if (qb > 0) m->spans.push_back({0, cv_.w, fb});
+                    continue;
+                }
+                int run_q = qb, run_x = 0;
+                for (int x = bx0; x <= bx1; x++) {
+                    int q;
+                    if (x == bx1) q = qb;
+                    else {
+                        size_t i = size_t(y - by0) * size_t(bw) + size_t(x - bx0);
+                        float a = tc->alpha[i];
+                        float v = a;
+                        if (lumin) {
+                            float r = tc->rgb[i * 3] + bc[0] * (1 - a), gg = tc->rgb[i * 3 + 1] + bc[1] * (1 - a), b = tc->rgb[i * 3 + 2] + bc[2] * (1 - a);
+                            v = 0.3f * r + 0.59f * gg + 0.11f * b;
+                        }
+                        q = int(std::lround(std::clamp(v, 0.f, 1.f) * 255));
+                    }
+                    if (q != run_q) {
+                        if (run_q > 0 && x > run_x) m->spans.push_back({run_x, x, run_q >= 255 ? 1.f : float(run_q) / 255.f});
+                        run_q = q;
+                        run_x = x;
+                    }
+                }
+                if (run_q > 0 && cv_.w > run_x) m->spans.push_back({run_x, cv_.w, run_q >= 255 ? 1.f : float(run_q) / 255.f});
+            }
+            m->row[size_t(m->h)] = u32(m->spans.size());
+            if (smask_cache_.size() < 4096) smask_cache_.emplace(ck, m);
+        }
+        g().clip = g().clip ? std::make_shared<SpanMask>(intersect(*g().clip, *m)) : m;
+        return true;
+    }
+
+    Result<bool> ext_gstate(const Obj &res, Bytes name) {
+        TRY(gsd, resource(res, "ExtGState", name));
+        if (!gsd.is(Kind::Dict)) return true;
+        for (const DictEntry &e : st_.dict(gsd)) {
+            auto k = st_.name_str(e.key);
+            TRY(v, doc_.resolve(e.val));
+            if (k == "CA" && v.is_num()) g().sa = float(std::clamp(v.num(), 0.0, 1.0));
+            else if (k == "ca" && v.is_num()) g().fa = float(std::clamp(v.num(), 0.0, 1.0));
+            else if (k == "LW" && v.is_num()) g().ss.width = std::fabs(v.num());
+            else if (k == "LC" && v.is(Kind::Int)) g().ss.cap = int(std::clamp<i64>(v.i, 0, 2));
+            else if (k == "LJ" && v.is(Kind::Int)) g().ss.join = int(std::clamp<i64>(v.i, 0, 2));
+            else if (k == "ML" && v.is_num()) g().ss.miter = v.num();
+            else if (k == "SMask" && v.is(Kind::Dict)) TRYV(apply_smask(v, res));
+            else if (k == "BM") {
+                Obj b = v;
+                if (b.is(Kind::Array) && b.a > 0) b = st_.array(b)[0];
+                if (b.is(Kind::Name)) {
+                    static const char *modes[] = {"Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn",
+                                                  "HardLight", "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity"};
+                    auto nm = st_.name_str(b.a);
+                    g().bm = 0;
+                    for (int i = 0; i < 16; i++) if (nm == modes[i]) g().bm = i;
+                    if (nm == "Compatible") g().bm = 0;
+                }
+            }
+        }
+        return true;
+    }
+
+    // LOD (after galgo's form textures): a form at most 64 device px across is rendered once per power-of-two size
+    // (and inherited colours/alpha) into an S×S texture and resampled at each use (2×2 samples per pixel).
+    // Nested forms inside the texture use their own textures, so recursive forms cost per distinct size, not per
+    // instance. Approximation: resampling blur, like any texture cache.
+    // Large transparency groups (`group`, up to 2048 px across): the group is rendered once per size and colour,
+    // neutral (alpha 1, Normal, no clip), and each instance composites it with its own blend mode, alpha and
+    // clip/soft mask, as a group is composited. Rotated or reflected copies of a group reuse the same texture.
+    bool form_texture(const Obj &xo, const double v[4], const Obj &parent_res, const Rect &dr, bool group = false) {
+        double ext = std::fmax(dr.x1 - dr.x0, dr.y1 - dr.y0);
+        static const bool no_big = getenv("PARROCHA_NOBIGTEX") != nullptr;
+        if (ext > 64 && (!group || no_big || !(ext <= 2048))) return false;
+        // `big`: group semantics (neutral texture, composited with the instance's blend/alpha/clip), for
+        // transparency groups of any size; plain forms keep the baked small-texture path.
+        const bool big = group && !no_big;
+        if (!(ext <= 2048) || pc_->depth >= 48) return false;
+        u64 id = xo.u;
+        if (pc_->active.count(id)) return false;
+        const GState &G = g();
+        int S = 8;
+        if (big) {
+            // Size from the form's own scale (not the rotated device box), in quarter-octave steps.
+            double sxn = std::hypot(G.ctm.a, G.ctm.b) * std::fabs(v[2] - v[0]), syn = std::hypot(G.ctm.c, G.ctm.d) * std::fabs(v[3] - v[1]);
+            double need = std::fmax(64.0, std::fmax(sxn, syn));
+            S = int(std::ceil(64.0 * std::exp2(std::ceil(4.0 * std::log2(need / 64.0)) / 4.0)));
+            S = (S + 7) & ~7;
+            if (S > 2048) return false;
+        } else {
+            while (S < ext) S *= 2;
+        }
+        auto hf = [](float f) { u32 u; std::memcpy(&u, &f, 4); return u64(u); };
+        u64 key = id * 0x9E3779B97F4A7C15ull ^ u64(S) * 0xC2B2AE3D27D4EB4Full;
+        for (float f : {G.fill[0], G.fill[1], G.fill[2], G.stroke[0], G.stroke[1], G.stroke[2], big ? 1.f : G.fa, big ? 1.f : G.sa})
+            key = (key ^ hf(f)) * 0x100000001B3ull;
+        if (big) key = (key ^ 0xB16) * 0x100000001B3ull;
+        std::shared_ptr<PatternCtx::FormTex> tex;
+        static u64 cyc_build = 0, cyc_paint = 0, n_build = 0, n_paint = 0;
+        static bool reg = [] { if (getenv("PARROCHA_OPPROF")) atexit([] { fprintf(stderr, "form_texture: build %llu x %.0fM cyc total, paint %llu x %.0fM cyc total\n", (unsigned long long)n_build, double(cyc_build) / 1e6, (unsigned long long)n_paint, double(cyc_paint) / 1e6); }); return true; }();
+        (void)reg;
+        u64 fc0 = cycles();
+        if (auto it = pc_->form_tex.find(key); it != pc_->form_tex.end()) tex = it->second;
+        else {
+            n_build++;
+            Canvas tc(S, S, true);
+            double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
+            double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
+            double sx = S / (x1 - x0), sy = S / (y1 - y0);
+            Mat m{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
+            auto data = doc_.stream_data(xo);
+            auto fres = doc_.get(xo, st_.intern("Resources"));
+            if (data) {
+                pc_->active.insert(id);
+                pc_->depth++;
+                Interp sub(doc_, tc, pc_, m);
+                double bb[4] = {x0, y0, x1, y1};
+                GState base = G;
+                base.clip.reset();
+                if (big) { base.fa = base.sa = 1; base.bm = 0; }
+                (void)sub.run_tile(Bytes{data->data(), data->size()}, fres && fres->is(Kind::Dict) ? *fres : parent_res, m, bb,
+                                   nullptr, &base);
+                pc_->depth--;
+                pc_->active.erase(id);
+            }
+            tc.flush();
+            tex = std::make_shared<PatternCtx::FormTex>();
+            tex->S = S;
+            tex->rgba.resize(size_t(S) * size_t(S) * 4);
+            for (size_t i = 0; i < size_t(S) * size_t(S); i++) {
+                for (int k = 0; k < 3; k++) tex->rgba[i * 4 + size_t(k)] = tc.rgb[i * 3 + size_t(k)];
+                tex->rgba[i * 4 + 3] = tc.alpha[i];
+            }
+            pc_->form_tex[key] = tex;
+            cyc_build += cycles() - fc0;
+        }
+        u64 fc1 = cycles();
+        n_paint++;
+        struct PaintT { u64 c; u64 &acc; ~PaintT() { acc += cycles() - c; } } paint_t{fc1, cyc_paint};
+        // Device → texture: inverse CTM (device → form space), then BBox → [0,S]².
+        Mat inv;
+        if (!G.ctm.invert(&inv)) return true;
+        double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
+        double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
+        double sx = S / (x1 - x0), sy = S / (y1 - y0);
+        Mat d2t = inv.then(Mat{sx, 0, 0, -sy, -x0 * sx, y1 * sy});
+        path_.clear();
+        path_.move({v[0], v[1]});
+        path_.line({v[2], v[1]});
+        path_.line({v[2], v[3]});
+        path_.line({v[0], v[3]});
+        path_.close();
+        flatten(path_, G.ctm, tol(), scratch_);
+        path_.clear();
+        SpanMask mk = rasterize(scratch_, Rule::NonZero, cv_.w, cv_.h);
+        const PatternCtx::FormTex &T = *tex;
+        auto shader = [&](int y, int xa, int xb, float *out) {
+            // The 4 sample positions of pixel xa, stepped by the matrix's x column for each next pixel.
+            Pt q[4];
+            for (int j = 0; j < 2; j++)
+                for (int i = 0; i < 2; i++) q[j * 2 + i] = d2t.apply({xa + 0.25 + 0.5 * i, y + 0.25 + 0.5 * j});
+            const double ax = d2t.a, bx = d2t.b;
+            const int S1 = T.S - 1;
+            const float *tex = T.rgba.data();
+            for (int x = xa; x < xb; x++, out += 4) {
+                float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                for (int k = 0; k < 4; k++) {
+                    int tx = std::clamp(int(std::floor(q[k].x)), 0, S1), ty = std::clamp(int(std::floor(q[k].y)), 0, S1);
+                    const float *p = tex + (size_t(ty) * size_t(T.S) + size_t(tx)) * 4;
+                    a0 += p[0]; a1 += p[1]; a2 += p[2]; a3 += p[3];
+                    q[k].x += ax;
+                    q[k].y += bx;
+                }
+                out[0] = a0 * 0.25f; out[1] = a1 * 0.25f; out[2] = a2 * 0.25f; out[3] = a3 * 0.25f;
+            }
+        };
+        if (big) {
+            sync_canvas();
+            cv_.blend = G.bm;
+            cv_.paint_shader(mk, shader, G.fa, G.clip.get());
+            cv_.blend = 0;
+        } else {
+            cv_.paint_shader(mk, shader, 1.f, G.clip.get());
+        }
+        return true;
+    }
+
+    Result<std::array<float, 4>> form_average(const Obj &xo, const double v[4], const Obj &parent_res) {
+        u64 key = xo.u;
+        auto it = pc_->form_avg.find(key);
+        if (it != pc_->form_avg.end()) return it->second;
+        std::array<float, 4> a{0, 0, 0, 0};
+        if (pc_->depth < 64 && !pc_->active.count(key)) {
+            constexpr int N = 16;
+            Canvas tc(N, N, true);
+            double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
+            double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
+            double sx = N / (x1 - x0), sy = N / (y1 - y0);
+            Mat m{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
+            auto data = doc_.stream_data(xo);
+            TRY(fres, doc_.get(xo, st_.intern("Resources")));
+            if (data) {
+                pc_->active.insert(key);
+                pc_->depth++;
+                Interp sub(doc_, tc, pc_, m);
+                double bb[4] = {x0, y0, x1, y1};
+                auto r = sub.run_tile(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : parent_res, m, bb);
+                pc_->depth--;
+                pc_->active.erase(key);
+                (void)r;  // a broken form averages what it drew
+            }
+            tc.flush();
+            double acc[4] = {0, 0, 0, 0};
+            for (int i = 0; i < N * N; i++) {
+                for (int k = 0; k < 3; k++) acc[k] += tc.rgb[size_t(i) * 3 + size_t(k)];
+                acc[3] += tc.alpha[size_t(i)];
+            }
+            for (int k = 0; k < 4; k++) a[size_t(k)] = float(acc[k] / (N * N));
+        }
+        pc_->form_avg[key] = a;
+        return a;
+    }
+
+    // Image XObjects: 8-bit Gray/RGB/CMYK (ICCBased by N), Decode arrays. Point-sampled 4×4 per device pixel
+    // like the reference. Large Flate images (no predictor) are inflated as a stream: samples are bucketed by
+    // source row and filled as rows come out, so memory stays bounded whatever the image size.
+    // xo: the image stream, or (inline images) a dictionary with full key names and the raw data in `inl`.
+    Result<bool> draw_image(const Obj &xo, const Obj &res, const Bytes *inl = nullptr) {
+        if (oc_hidden_) return true;
+        flush_text();
+        auto num = [&](const char *k, i64 dflt) -> i64 {
+            auto r = doc_.get(xo, st_.intern(k));
+            return r && r->is(Kind::Int) ? r->i : dflt;
+        };
+        i64 IW = num("Width", 0), IH = num("Height", 0), bpc = num("BitsPerComponent", 8);
+        auto im = doc_.get(xo, st_.intern("ImageMask"));
+        const bool mask = im && im->is(Kind::Bool) && im->i;
+        if (mask) bpc = 1;
+        if (!(bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16) || IW <= 0 || IH <= 0 || IW > (1 << 20) ||
+            IH > (1 << 20)) {
+            stats.skipped++;
+            return true;
+        }
+        CSInfo ci;
+        if (!mask) {
+            TRY(cs, doc_.get(xo, st_.intern("ColorSpace")));
+            if (cs.is(Kind::Name) || cs.is(Kind::Array)) { TRY(c, parse_cs(cs, res)); ci = c; }
+            if (ci.pattern || ci.n < 1 || ci.n > 8 || (!ci.conv && ci.n != 1 && ci.n != 3 && ci.n != 4)) { stats.skipped++; return true; }
+        }
+        const int ncs = mask ? 1 : ci.n;  // components per source sample
+        double dl[8], dh[8];              // Decode ranges
+        for (int k = 0; k < ncs; k++) {
+            dl[k] = 0;
+            dh[k] = ci.conv && ci.conv->k == ColorConv::Indexed ? std::ldexp(1.0, int(bpc)) - 1
+                  : ci.conv && ci.conv->k == ColorConv::Lab ? (k == 0 ? 100 : 0) : 1;
+            if (ci.conv && ci.conv->k == ColorConv::Lab && k > 0) { dl[k] = ci.conv->range[2 * (k - 1)]; dh[k] = ci.conv->range[2 * (k - 1) + 1]; }
+        }
+        {
+            TRY(dec, doc_.get(xo, st_.intern("Decode")));
+            if (dec.is(Kind::Array) && dec.a >= u32(2 * ncs)) {
+                auto a = st_.array(dec);
+                for (int k = 0; k < ncs; k++) { dl[k] = a[size_t(2 * k)].num(); dh[k] = a[size_t(2 * k + 1)].num(); }
+            }
+        }
+        // Fast path: 8-bit device samples, streamed. Everything else is decoded whole and expanded here to 8-bit
+        // RGB (or, for stencil masks, 8-bit coverage), then sampled the same way.
+        const bool direct = !mask && !ci.conv && bpc == 8 && !inl;
+        int nc = direct ? ci.n : mask ? 1 : 3;
+        float dlo[4] = {0, 0, 0, 0}, dsc[4] = {1, 1, 1, 1};
+        if (direct)
+            for (int k = 0; k < nc; k++) { dlo[k] = float(dl[k]); dsc[k] = float(dh[k] - dl[k]); }
+        std::vector<u8> pre;  // expanded samples when !direct
+        if (!direct) {
+            const size_t srow = (size_t(IW) * size_t(ncs) * size_t(bpc) + 7) / 8;
+            const u64 rawtot = u64(srow) * u64(IH);
+            if (rawtot > (u64(256) << 20)) { stats.skipped++; return true; }
+            std::vector<u8> data;
+            if (inl) {
+                TRY(sp, doc_.filter_specs(xo));
+                auto d = decode_filters(*inl, sp, rawtot * 2 + 65536, true);
+                if (!d) { stats.skipped++; return true; }
+                data = std::move(*d);
+            } else {
+                auto d = doc_.stream_data(xo, rawtot * 2 + 65536, true);
+                if (!d) { stats.skipped++; return true; }
+                data = std::move(*d);
+            }
+            pre.resize(size_t(IW) * size_t(IH) * size_t(nc));
+            const double mx = std::ldexp(1.0, int(bpc)) - 1;
+            for (i64 r = 0; r < IH; r++) {
+                const u8 *row = data.data() + size_t(r) * srow;
+                const size_t avail = data.size() > size_t(r) * srow ? data.size() - size_t(r) * srow : 0;
+                auto sample = [&](size_t idx) -> u32 {
+                    size_t bit = idx * size_t(bpc);
+                    if (bit / 8 >= avail) return 0;
+                    if (bpc == 8) return row[idx];
+                    if (bpc == 16) return bit / 8 + 1 < avail ? u32(row[bit / 8]) << 8 | row[bit / 8 + 1] : 0;
+                    return (row[bit / 8] >> (8 - int(bpc) - int(bit % 8))) & ((1u << bpc) - 1);
+                };
+                for (i64 c = 0; c < IW; c++) {
+                    double v[8];
+                    for (int k = 0; k < ncs; k++) v[k] = dl[k] + double(sample(size_t(c) * size_t(ncs) + size_t(k))) / mx * (dh[k] - dl[k]);
+                    u8 *o = pre.data() + (size_t(r) * size_t(IW) + size_t(c)) * size_t(nc);
+                    if (mask) { o[0] = v[0] < 0.5 ? 255 : 0; continue; }  // sample 0 (after Decode) paints
+                    float rgb[3];
+                    if (ci.conv) ci.conv->rgb(v, rgb);
+                    else to_rgb(v, ci.n, rgb);
+                    for (int k = 0; k < 3; k++) o[k] = u8(std::lround(std::clamp(rgb[k], 0.f, 1.f) * 255));
+                }
+            }
+        }
+        Mat inv;
+        if (!g().ctm.invert(&inv)) return true;
+        // Device window: the image's bounding box ∩ canvas ∩ clip bounds.
+        double bx0 = 1e300, by0 = 1e300, bx1 = -1e300, by1 = -1e300;
+        for (Pt q : {Pt{0, 0}, Pt{1, 0}, Pt{0, 1}, Pt{1, 1}}) {
+            Pt d = g().ctm.apply(q);
+            bx0 = std::min(bx0, d.x); by0 = std::min(by0, d.y); bx1 = std::max(bx1, d.x); by1 = std::max(by1, d.y);
+        }
+        int x0 = std::max(0, int(std::floor(bx0))), y0 = std::max(0, int(std::floor(by0)));
+        int x1 = std::min(cv_.w, int(std::ceil(bx1))), y1 = std::min(cv_.h, int(std::ceil(by1)));
+        const SpanMask *clip = g().clip.get();
+        if (clip) { y0 = std::max(y0, clip->y0); y1 = std::min(y1, clip->y0 + clip->h); }
+        if (x1 <= x0 || y1 <= y0) return true;
+        int w = x1 - x0, h = y1 - y0;
+        stats.images++;
+        const bool trc = getenv("PARROCHA_TRAZA") != nullptr;
+        auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        double ti0 = clk();
+        // Samples: source (row, col) for each of the 16 sub-positions of every pixel, bucketed by row.
+        const size_t npx = size_t(w) * size_t(h);
+        std::vector<u32> cnt(size_t(IH) + 1, 0);
+        std::vector<u32> scol, spix;
+        auto sample_rc = [&](int px, int py, int k, i64 *row, i64 *col) {
+            Pt u = inv.apply({px + (k % 4 + 0.5) / 4.0, py + (k / 4 + 0.5) / 4.0});
+            if (!(u.x >= 0 && u.x < 1 && u.y > 0 && u.y <= 1)) return false;
+            *col = std::min<i64>(IW - 1, i64(u.x * double(IW)));
+            *row = std::min<i64>(IH - 1, i64((1 - u.y) * double(IH)));
+            return true;
+        };
+        // Two passes over the device rows, split statically across threads (deterministic order): count per
+        // (thread, source row), prefix in (row, thread) order, then fill.
+        {
+            const int NT = int(std::max(1u, std::min({32u, cpu_count(), unsigned(h)})));
+            std::vector<std::vector<u32>> tc(static_cast<size_t>(NT));
+            auto rows_of = [&](int t, int *a0, int *a1) {
+                *a0 = y0 + int(i64(h) * t / NT);
+                *a1 = y0 + int(i64(h) * (t + 1) / NT);
+            };
+            Pool::get().parallel_for(NT, [&](int t) {
+                std::vector<u32> &c = tc[size_t(t)];
+                c.assign(size_t(IH), 0);
+                int a0, a1;
+                rows_of(t, &a0, &a1);
+                for (int py = a0; py < a1; py++)
+                    for (int px = x0; px < x1; px++)
+                        for (int k = 0; k < 16; k++) {
+                            i64 r, cc;
+                            if (sample_rc(px, py, k, &r, &cc)) c[size_t(r)]++;
+                        }
+            });
+            // cnt[r] = start of row r; tc[t][r] becomes thread t's write cursor inside row r.
+            u32 run = 0;
+            for (size_t r = 0; r < size_t(IH); r++) {
+                cnt[r] = run;
+                for (int t = 0; t < NT; t++) {
+                    u32 n = tc[size_t(t)][r];
+                    tc[size_t(t)][r] = run;
+                    run += n;
+                }
+            }
+            cnt[size_t(IH)] = run;
+            scol.resize(run);
+            spix.resize(run);
+            Pool::get().parallel_for(NT, [&](int t) {
+                std::vector<u32> &fp = tc[size_t(t)];
+                int a0, a1;
+                rows_of(t, &a0, &a1);
+                for (int py = a0; py < a1; py++)
+                    for (int px = x0; px < x1; px++)
+                        for (int k = 0; k < 16; k++) {
+                            i64 r, cc;
+                            if (!sample_rc(px, py, k, &r, &cc)) continue;
+                            u32 at = fp[size_t(r)]++;
+                            scol[at] = u32(cc);
+                            spix[at] = u32(size_t(py - y0) * size_t(w) + size_t(px - x0));
+                        }
+            });
+        }
+        const size_t rowbytes = size_t(IW) * size_t(nc);
+        if (trc) fprintf(stderr, "image %lldx%lld: %zu samples bucketed in %.3fs\n", (long long)IW, (long long)IH, scol.size(), clk() - ti0);
+        // Each sample owns nc byte slots: deliveries (possibly concurrent, any order, any split) copy the
+        // bytes of the samples they cover. No shared accumulation, so no races.
+        std::vector<u8> sbytes(scol.size() * size_t(nc), 0);
+        auto deliver = [&](u64 pos, const u8 *p, size_t n) {
+            if (!n) return;
+            u64 end = pos + n;
+            i64 r0 = i64(pos / rowbytes), r1 = std::min<i64>(IH - 1, i64((end - 1) / rowbytes));
+            for (i64 r = r0; r <= r1; r++) {
+                u32 i0 = cnt[size_t(r)], i1 = cnt[size_t(r) + 1];
+                if (i0 == i1) continue;
+                u64 rb = u64(r) * rowbytes;
+                bool whole = rb >= pos && rb + rowbytes <= end;
+                for (u32 i = i0; i < i1; i++) {
+                    u64 b0 = rb + u64(scol[i]) * u64(nc);
+                    u8 *dst = sbytes.data() + size_t(i) * size_t(nc);
+                    if (whole || (b0 >= pos && b0 + u64(nc) <= end)) {
+                        std::memcpy(dst, p + (b0 - pos), size_t(nc));
+                    } else {
+                        for (int k = 0; k < nc; k++)
+                            if (b0 + u64(k) >= pos && b0 + u64(k) < end) dst[k] = p[b0 + u64(k) - pos];
+                    }
+                }
+            }
+        };
+        const u64 total = u64(rowbytes) * u64(IH);
+        if (!direct) {
+            deliver(0, pre.data(), pre.size());
+        } else if (total > (u64(256) << 20)) {
+            auto sp = doc_.filter_specs(xo);
+            bool streamed = false;
+            if (sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && (*sp)[0].predictor <= 1) {
+                const StreamInfo &si = st_.stream(xo);
+                Bytes f = doc_.file();
+                if (si.offset < f.n) {
+                    Bytes raw = f.sub(size_t(si.offset), size_t(std::min<u64>(si.length, f.n - si.offset)));
+                    unsigned nt = std::max(1u, std::min(64u, cpu_count()));
+                    // Pieces that touch no sampled row are never resolved.
+                    std::function<bool(u64, u64)> want = [&](u64 pos, u64 n) {
+                        i64 r0 = i64(pos / rowbytes), r1 = std::min<i64>(IH - 1, i64((pos + n - 1) / rowbytes));
+                        return r0 < IH && cnt[size_t(r1) + 1] > cnt[size_t(r0)];
+                    };
+                    streamed = !getenv("PARROCHA_NOPINFLATE") && inflate_parallel(raw, nt, deliver, want, true);
+                    if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "image: parallel inflate %s\n", streamed ? "yes" : "no");
+                    if (!streamed) {
+                        u64 pos = 0;
+                        std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) {
+                            deliver(pos, p, n);
+                            pos += n;
+                        };
+                        inflate(raw, 0, 0, &sink);
+                        streamed = true;
+                    }
+                }
+            }
+            if (!streamed) { stats.skipped++; return true; }
+        } else {
+            // Budget: predictor rows carry a tag byte, so allow some slack; only `total` bytes are used.
+            auto data = doc_.stream_data(xo, total + u64(IH) * 8 + 65536, true);
+            if (!data) { stats.skipped++; return true; }
+            deliver(0, data->data(), std::min<size_t>(data->size(), size_t(total)));
+        }
+        if (trc) fprintf(stderr, "image: decoded+sampled at %.3fs\n", clk() - ti0);
+        if (mask) {
+            // Stencil: coverage = painting samples / 16, in the current fill colour.
+            std::vector<float> cov(npx, 0.f);
+            for (size_t i = 0; i < scol.size(); i++) cov[spix[i]] += sbytes[i] * (1.f / (255.f * 16.f));
+            const float fc[3] = {g().fill[0], g().fill[1], g().fill[2]};
+            SpanMask m;
+            m.y0 = y0;
+            m.h = h;
+            m.row.resize(size_t(h) + 1);
+            for (int r = 0; r < h; r++) {
+                m.row[size_t(r)] = u32(m.spans.size());
+                m.spans.push_back({x0, x1, 1.f});
+            }
+            m.row[size_t(h)] = u32(m.spans.size());
+            auto shader = [&](int y, int xa, int xb, float *out) {
+                for (int x = xa; x < xb; x++, out += 4) {
+                    float a = std::min(1.f, cov[size_t(y - y0) * size_t(w) + size_t(x - x0)]);
+                    out[0] = fc[0] * a; out[1] = fc[1] * a; out[2] = fc[2] * a; out[3] = a;
+                }
+            };
+            cv_.paint_shader(m, shader, g().fa, clip);
+            return true;
+        }
+        // Per pixel: average of its samples.
+        std::vector<float> acc(npx * 3, 0.f);
+        std::vector<u8> nsm(npx, 0);
+        for (size_t i = 0; i < scol.size(); i++) {
+            const u8 *pz = sbytes.data() + i * size_t(nc);
+            float v[4];
+            for (int k = 0; k < nc; k++) v[k] = dlo[k] + dsc[k] * (float(pz[k]) * (1.f / 255.f));
+            float rgb[3];
+            if (nc == 1) rgb[0] = rgb[1] = rgb[2] = v[0];
+            else if (nc == 3) { rgb[0] = v[0]; rgb[1] = v[1]; rgb[2] = v[2]; }
+            else { double c4[4] = {v[0], v[1], v[2], v[3]}; cmyk_rgb(c4, rgb); }
+            float *a = acc.data() + size_t(spix[i]) * 3;
+            a[0] += rgb[0]; a[1] += rgb[1]; a[2] += rgb[2];
+            nsm[spix[i]]++;
+        }
+        std::vector<float> img(npx * 3);
+        std::vector<u8> valid(npx);
+        for (size_t i = 0; i < npx; i++) {
+            if (!nsm[i]) continue;
+            float inv_n = 1.f / float(nsm[i]);
+            img[i * 3] = acc[i * 3] * inv_n;
+            img[i * 3 + 1] = acc[i * 3 + 1] * inv_n;
+            img[i * 3 + 2] = acc[i * 3 + 2] * inv_n;
+            valid[i] = nsm[i] >= 8;
+        }
+        cv_.blend = g().bm;
+        cv_.img_alpha = g().fa;
+        cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
+        cv_.blend = 0;
+        cv_.img_alpha = 1;
+        return true;
+    }
+
+    Result<bool> do_xobject(const Obj &res, Bytes name, u32 depth) {
+        if (oc_hidden_) return true;
+        auto ro = resource(res, "XObject", name);
+        if (!ro || !ro->is(Kind::Stream)) return true;
+        Obj xo = *ro;
+        Obj sub = st_.get(xo, st_.intern("Subtype"));
+        if (sub.is(Kind::Name) && st_.name_str(sub.a) == "Image") return draw_image(xo, res);
+        if (!sub.is(Kind::Name) || st_.name_str(sub.a) != "Form") {
+            stats.skipped++;
+            return true;
+        }
+        if (depth >= 64) return fail(Err::Budget, "form nesting too deep");
+        // Cycle guard: identify the form by its stream index in the store.
+        i64 id = i64(xo.u);
+        if (!form_stack_.insert(id).second) return true;  // a form drawing itself: draw nothing more
+        stats.forms++;
+        GState saved = g();
+        gs_.push_back(saved);
+        Obj mo = st_.get(xo, st_.intern("Matrix"));
+        TRY(mr, doc_.resolve(mo));
+        if (mr.is(Kind::Array) && mr.a == 6) {
+            auto a = st_.array(mr);
+            double v[6];
+            bool ok = true;
+            for (int i = 0; i < 6; i++) {
+                TRY(x, doc_.resolve(a[size_t(i)]));
+                if (!x.is_num()) ok = false;
+                v[i] = x.num();
+            }
+            if (ok) g().ctm = Mat{v[0], v[1], v[2], v[3], v[4], v[5]}.then(g().ctm);
+        }
+        TRY(bb, doc_.get(xo, st_.intern("BBox")));
+        if (bb.is(Kind::Array) && bb.a == 4) {
+            auto a = st_.array(bb);
+            double v[4];
+            for (int i = 0; i < 4; i++) v[i] = a[size_t(i)].num();
+            // Device bounds of the BBox: forms entirely off the canvas or the clip draw nothing (exact cull).
+            Rect dr = Rect::none();
+            for (Pt c : {Pt{v[0], v[1]}, Pt{v[2], v[1]}, Pt{v[2], v[3]}, Pt{v[0], v[3]}}) dr.add(g().ctm.apply(c));
+            Rect lim{0, 0, double(cv_.w), double(cv_.h)};
+            if (const SpanMask *cl = g().clip.get()) {
+                lim.y0 = std::fmax(lim.y0, cl->y0);
+                lim.y1 = std::fmin(lim.y1, cl->y0 + cl->h);
+                if (cl->empty()) lim.y1 = lim.y0;
+            }
+            if (!(dr.x1 > lim.x0 && dr.x0 < lim.x1 && dr.y1 > lim.y0 && dr.y0 < lim.y1)) {
+                gs_.pop_back();
+                form_stack_.erase(id);
+                return true;
+            }
+            // LOD: a form under 4 device pixels is drawn as its average colour over its BBox. The average is
+            // rendered once per form object at 16 px (recursively, so nested forms cost linear, not exponential).
+            if (std::fmax(dr.x1 - dr.x0, dr.y1 - dr.y0) < 4.0 && v[2] != v[0] && v[3] != v[1]) {
+                auto avg = form_average(xo, v, res);
+                if (avg && (*avg)[3] > 0.f) {
+                    path_.clear();
+                    path_.move({v[0], v[1]});
+                    path_.line({v[2], v[1]});
+                    path_.line({v[2], v[3]});
+                    path_.line({v[0], v[3]});
+                    path_.close();
+                    flatten(path_, g().ctm, tol(), scratch_);
+                    float col[3] = {(*avg)[0] / (*avg)[3], (*avg)[1] / (*avg)[3], (*avg)[2] / (*avg)[3]};
+                    paint_polys(scratch_, Rule::NonZero, col, (*avg)[3] * g().fa);
+                    path_.clear();
+                }
+                gs_.pop_back();
+                form_stack_.erase(id);
+                return true;
+            }
+            static const bool no_tex = getenv("PARROCHA_NOFORMTEX") != nullptr;
+            bool tgroup = false;
+            if (Obj gr = st_.get(xo, st_.intern("Group")); true) {
+                auto grd = doc_.resolve(gr);
+                if (grd && grd->is(Kind::Dict)) {
+                    Obj sv = st_.get(*grd, st_.intern("S"));
+                    tgroup = sv.is(Kind::Name) && st_.name_str(sv.a) == "Transparency";
+                }
+            }
+            if (!no_tex && v[2] != v[0] && v[3] != v[1] && form_texture(xo, v, res, dr, tgroup)) {
+                gs_.pop_back();
+                form_stack_.erase(id);
+                return true;
+            }
+            path_.clear();
+            path_.move({v[0], v[1]});
+            path_.line({v[2], v[1]});
+            path_.line({v[2], v[3]});
+            path_.line({v[0], v[3]});
+            path_.close();
+            pending_clip_ = 0;
+            end_path();
+        }
+        TRY(fres, doc_.get(xo, st_.intern("Resources")));
+        auto data = doc_.stream_data(xo);
+        Result<bool> r = true;
+        if (data) r = run(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : res, depth + 1);
+        gs_.pop_back();
+        form_stack_.erase(id);
+        return r;
+    }
+
+    // Operators that never touch the canvas themselves, or only through the deferred paths.
+    static bool painter_safe(u32 opc) {
+        static const u32 ok[] = {
+            opcode("m"), opcode("l"), opcode("c"), opcode("v"), opcode("y"), opcode("h"), opcode("re"),
+            opcode("f"), opcode("F"), opcode("f*"), opcode("S"), opcode("s"), opcode("B"), opcode("B*"), opcode("b"),
+            opcode("b*"), opcode("n"), opcode("W"), opcode("W*"), opcode("q"), opcode("Q"), opcode("cm"),
+            opcode("g"), opcode("G"), opcode("rg"), opcode("RG"), opcode("k"), opcode("K"), opcode("w"), opcode("J"),
+            opcode("j"), opcode("M"), opcode("d"), opcode("i"), opcode("ri"), opcode("BT"), opcode("ET"),
+            opcode("Tf"), opcode("Td"), opcode("TD"), opcode("Tm"), opcode("T*"), opcode("Tc"), opcode("Tw"),
+            opcode("Tz"), opcode("TL"), opcode("Ts"), opcode("Tr"), opcode("Tj"), opcode("TJ"), opcode("'"),
+            opcode("\""), opcode("BMC"), opcode("BDC"), opcode("EMC"), opcode("MP"), opcode("DP"), opcode("cs"),
+            opcode("CS"), opcode("sc"), opcode("SC"), opcode("scn"), opcode("SCN")};
+        for (u32 o : ok) if (o == opc) return true;
+        return false;
+    }
+    Result<bool> run(Bytes content, const Obj &res, u32 depth) {
+        Lexer lx(content);
+        const bool fed = feed_ && depth == 0 && content.p == feed_->buf;
+        // Large page content: lexed ahead on helper threads (the interpreter only consumes tokens).
+        std::unique_ptr<TokenPipe> pipe;
+        if (depth == 0 && (fed || content.n >= (size_t(8) << 20)) && !getenv("PARROCHA_NOPIPE")) {
+            TokenPipe::Avail av;
+            if (fed) {
+                Feed *f = feed_.get();
+                av = [f](u64 upto) -> u64 {
+                    std::unique_lock<std::mutex> lk(f->mu);
+                    f->cv.wait(lk, [&] { return f->done || f->avail >= upto || f->cancel; });
+                    return f->done ? f->final_n : f->avail;  // less than upto only when cancelled (run() is over)
+                };
+            } else {
+                const u64 n = content.n;
+                av = [n](u64) -> u64 { return n; };
+            }
+            unsigned nt = unsigned(std::clamp(getenv("PARROCHA_PIPE_THREADS") ? atoi(getenv("PARROCHA_PIPE_THREADS")) : 3, 1, 16));
+            pipe = std::make_unique<TokenPipe>(content, std::move(av), nt);
+            if (!painter_ && !nested_ && !getenv("PARROCHA_NOPAINTER")) start_painter();
+        }
+        struct PainterStop {
+            Interp *in;
+            bool on;
+            ~PainterStop() { if (on) in->stop_painter(); }
+        } painter_stop{this, painter_ != nullptr && depth == 0};
+        constexpr int MAXOP = 64;
+        double num[MAXOP];
+        Token names[MAXOP];
+        int nn = 0, nnames = 0;
+        std::vector<double> arr;
+        struct TJItem { bool is_str; double n; std::string s; };
+        std::vector<TJItem> tj;
+        std::string str;
+        bool in_arr = false;
+        size_t q_base = gs_.size();
+        for (;;) {
+            u64 lc0 = op_prof_ ? cycles() : 0;
+            Token t;
+            if (pipe) {
+                t = pipe->next();
+                if (fed) feed_release(pipe->pos());
+            } else {
+                if (fed) feed_wait(lx, false);
+                t = lx.next();
+            }
+            if (op_prof_) lex_cyc_ += cycles() - lc0;
+            if (t.t == Tok::End) break;
+            switch (t.t) {
+            case Tok::Int:
+            case Tok::Real:
+                if (in_arr) {
+                    arr.push_back(t.t == Tok::Int ? double(t.i) : t.r);
+                    tj.push_back({false, arr.back(), {}});
+                } else if (nn < MAXOP) num[nn++] = t.t == Tok::Int ? double(t.i) : t.r;
+                continue;
+            case Tok::Name:
+                if (nnames < MAXOP) names[nnames++] = t;
+                continue;
+            case Tok::ArrayOpen: in_arr = true; arr.clear(); tj.clear(); continue;
+            case Tok::String:
+            case Tok::HexString: {
+                std::string d = t.t == Tok::String ? decode_literal_string(t.text) : decode_hex_string(t.text);
+                if (in_arr) tj.push_back({true, 0, std::move(d)});
+                else str = std::move(d);
+                continue;
+            }
+            case Tok::ArrayClose: in_arr = false; continue;
+            case Tok::Keyword: break;
+            default: continue;  // strings, dicts: operands of ops we do not draw yet
+            }
+            stats.ops++;
+            auto op = t.text.sv();
+            if (op_prof_) {
+                // Cycles from one operator to the next, charged to the earlier one (includes lexing its successor's
+                // operands, so a rough split).
+                u64 now = cycles();
+                if (!prof_prev_.empty()) { auto &e = prof_[prof_prev_]; e.first += now - prof_t_; e.second++; }
+                prof_prev_.assign(op);
+                prof_t_ = now;
+            }
+            if (nested_) {
+                static const std::unordered_set<std::string_view> ok_ops = {
+                    "q", "m", "l", "c", "v", "y", "h", "re", "W", "W*", "n", "f", "F", "f*", "cm", "g", "rg", "k",
+                    "cs", "sc", "scn", "w", "J", "j", "M", "d", "i", "ri"};
+                if (nested_abort_ || !ok_ops.count(op)) {
+                    nested_abort_ = true;
+                    return fail(Err::Unsupported, "nested clips: outside the model");
+                }
+            }
+            if (rec_) {
+                static const std::unordered_set<std::string_view> rec_ops = {
+                    "q", "Q", "m", "l", "c", "v", "y", "h", "re", "n", "f", "F", "f*", "S", "s", "B", "B*", "b", "b*",
+                    "cm", "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN", "w", "J", "j", "M",
+                    "d", "i", "ri"};
+                if (rec_bad_ || !rec_ops.count(op)) {
+                    rec_bad_ = true;
+                    return fail(Err::Unsupported, "pattern sampler: outside the model");
+                }
+            }
+            const u32 opc = op.size() <= 3 ? opcode_rt(op) : 0xFFFFFFFFu;
+            if (painter_ && !painter_safe(opc)) sync_canvas();
+            auto arg = [&](int i, int count) { return nn >= count ? num[nn - count + i] : 0.0; };
+            bool ok_args = true;
+            auto need = [&](int c) { ok_args = nn >= c; return ok_args; };
+            if (op.size() == 1) {
+                switch (op[0]) {
+                case 'q':
+                    if (gs_.size() < 4096) gs_.push_back(g());
+                    break;
+                case 'Q':
+                    if (gs_.size() > q_base) gs_.pop_back();
+                    break;
+                case 'm': if (need(2)) path_.move({arg(0, 2), arg(1, 2)}); break;
+                case 'l': if (need(2)) path_.line({arg(0, 2), arg(1, 2)}); break;
+                case 'c':
+                    if (need(6)) path_.cubic({arg(0, 6), arg(1, 6)}, {arg(2, 6), arg(3, 6)}, {arg(4, 6), arg(5, 6)});
+                    break;
+                case 'v':
+                    if (need(4)) path_.cubic(path_.cur, {arg(0, 4), arg(1, 4)}, {arg(2, 4), arg(3, 4)});
+                    break;
+                case 'y':
+                    if (need(4)) path_.cubic({arg(0, 4), arg(1, 4)}, {arg(2, 4), arg(3, 4)}, {arg(2, 4), arg(3, 4)});
+                    break;
+                case 'h': path_.close(); break;
+                case 'S': stroke(); end_path(); break;
+                case 's': path_.close(); stroke(); end_path(); break;
+                case 'f': case 'F': fill(Rule::NonZero); end_path(); break;
+                case 'B': fill(Rule::NonZero); stroke(); end_path(); break;
+                case 'b': path_.close(); fill(Rule::NonZero); stroke(); end_path(); break;
+                case 'n': end_path(); break;
+                case 'W': pending_clip_ = 0; break;
+                case 'w': if (need(1)) g().ss.width = std::fabs(arg(0, 1)); break;
+                case 'J': if (need(1)) g().ss.cap = std::clamp(int(arg(0, 1)), 0, 2); break;
+                case 'j': if (need(1)) g().ss.join = std::clamp(int(arg(0, 1)), 0, 2); break;
+                case 'M': if (need(1)) g().ss.miter = arg(0, 1); break;
+                case 'd':
+                    g().ss.dash = arr;
+                    if (nn >= 1) g().ss.phase = arg(0, 1);
+                    for (double x : g().ss.dash) if (!(x >= 0) || !std::isfinite(x)) { g().ss.dash.clear(); break; }
+                    break;
+                case 'g': if (need(1)) device_color(false, 1, num, nn); break;
+                case 'G': if (need(1)) device_color(true, 1, num, nn); break;
+                case 'k': if (need(4)) device_color(false, 4, num, nn); break;
+                case 'K': if (need(4)) device_color(true, 4, num, nn); break;
+                case 'i': break;
+                default: stats.skipped++; break;
+                }
+            } else if (opc == opcode("re")) {
+                if (need(4)) {
+                    double x = arg(0, 4), y = arg(1, 4), w = arg(2, 4), h = arg(3, 4);
+                    path_.move({x, y});
+                    path_.line({x + w, y});
+                    path_.line({x + w, y + h});
+                    path_.line({x, y + h});
+                    path_.close();
+                }
+            } else if (opc == opcode("cm")) {
+                if (need(6)) {
+                    Mat m{arg(0, 6), arg(1, 6), arg(2, 6), arg(3, 6), arg(4, 6), arg(5, 6)};
+                    Mat r = m.then(g().ctm);
+                    if (r.finite()) g().ctm = r;
+                }
+            } else if (opc == opcode("f*")) { fill(Rule::EvenOdd); end_path(); }
+            else if (opc == opcode("B*")) { fill(Rule::EvenOdd); stroke(); end_path(); }
+            else if (opc == opcode("b*")) { path_.close(); fill(Rule::EvenOdd); stroke(); end_path(); }
+            else if (opc == opcode("W*")) pending_clip_ = 1;
+            else if (opc == opcode("rg")) { if (need(3)) device_color(false, 3, num, nn); }
+            else if (opc == opcode("RG")) { if (need(3)) device_color(true, 3, num, nn); }
+            else if (opc == opcode("cs") || opc == opcode("CS")) {
+                if (nnames > 0) TRYV(set_colorspace(opc == opcode("CS"), names[nnames - 1].text, res));
+            } else if (opc == opcode("sc") || opc == opcode("scn")) {
+                if (g().fill_pattern && nnames > 0) {
+                    TRY(po, resource(res, "Pattern", names[nnames - 1].text));
+                    g().fill_pat = po;
+                } else if (nn > 0) set_color(false, num, nn);
+            } else if (opc == opcode("SC") || opc == opcode("SCN")) {
+                if (g().stroke_pattern && nnames > 0) {
+                    TRY(po, resource(res, "Pattern", names[nnames - 1].text));
+                    g().stroke_pat = po;
+                } else if (nn > 0) set_color(true, num, nn);
+            } else if (opc == opcode("gs")) {
+                if (nnames > 0) TRYV(ext_gstate(res, names[nnames - 1].text));
+            } else if (opc == opcode("sh")) {
+                flush_text();
+                if (nnames > 0) TRYV(shade(res, names[nnames - 1].text));
+            } else if (opc == opcode("Do")) {
+                flush_text();
+                if (nnames > 0) TRYV(do_xobject(res, names[nnames - 1].text, depth));
+            } else if (opc == opcode("BT")) { tm_ = tlm_ = Mat{}; }
+            else if (opc == opcode("ET")) {}
+            else if (opc == opcode("Tf")) {
+                if (nnames > 0 && nn >= 1) {
+                    g().tfs = arg(0, 1);
+                    std::string key = cs_key(res, names[nnames - 1].text.sv());
+                    if (auto it = font_cache_.find(key); it != font_cache_.end()) g().font = it->second;
+                    else {
+                        TRY(fd, resource(res, "Font", names[nnames - 1].text));
+                        if (fd.is(Kind::Dict)) { TRY(fe, load_font(fd)); g().font = fe; }
+                        else g().font = nullptr;
+                        font_cache_.emplace(std::move(key), g().font);
+                    }
+                }
+            } else if (opc == opcode("Td") || opc == opcode("TD")) {
+                if (need(2)) {
+                    if (opc == opcode("TD")) g().tl = -arg(1, 2);
+                    tlm_ = Mat{1, 0, 0, 1, arg(0, 2), arg(1, 2)}.then(tlm_);
+                    tm_ = tlm_;
+                }
+            } else if (opc == opcode("Tm")) {
+                if (need(6)) { tlm_ = Mat{arg(0, 6), arg(1, 6), arg(2, 6), arg(3, 6), arg(4, 6), arg(5, 6)}; tm_ = tlm_; }
+            } else if (opc == opcode("T*")) { tlm_ = Mat{1, 0, 0, 1, 0, -g().tl}.then(tlm_); tm_ = tlm_; }
+            else if (opc == opcode("Tc")) { if (need(1)) g().tc = arg(0, 1); }
+            else if (opc == opcode("Tw")) { if (need(1)) g().tw = arg(0, 1); }
+            else if (opc == opcode("Tz")) { if (need(1)) g().th = arg(0, 1) / 100; }
+            else if (opc == opcode("TL")) { if (need(1)) g().tl = arg(0, 1); }
+            else if (opc == opcode("Ts")) { if (need(1)) g().rise = arg(0, 1); }
+            else if (opc == opcode("Tr")) { if (need(1)) g().tr = int(arg(0, 1)); }
+            else if (opc == opcode("Tj")) show_text(str);
+            else if (opc == opcode("'") || opc == opcode("\"")) {
+                if (opc == opcode("\"") && nn >= 2) { g().tw = arg(0, 2); g().tc = arg(1, 2); }
+                tlm_ = Mat{1, 0, 0, 1, 0, -g().tl}.then(tlm_);
+                tm_ = tlm_;
+                show_text(str);
+            } else if (opc == opcode("TJ")) {
+                for (const auto &it : tj) {
+                    if (it.is_str) show_text(it.s);
+                    else tm_ = Mat{1, 0, 0, 1, -it.n / 1000 * g().tfs * g().th, 0}.then(tm_);
+                }
+            } else if (opc == opcode("BDC") || opc == opcode("BMC")) {
+                bool hide = opc == opcode("BDC") && nnames >= 2 && names[0].text.sv() == "OC" && oc_off(res, names[1].text);
+                mc_.push_back(hide);
+                oc_hidden_ += hide;
+            } else if (opc == opcode("EMC")) {
+                if (!mc_.empty()) { oc_hidden_ -= mc_.back(); mc_.pop_back(); }
+            } else if (opc == opcode("BI")) {
+                // Inline image: the dictionary up to ID (abbreviated keys expanded), data up to an "EI" delimited
+                // by white space, then drawn like an image XObject.
+                if (pipe) {  // inline data breaks the pipe's stateless lexing: the rest is lexed here
+                    u64 p = pipe->pos();
+                    pipe->stop();
+                    pipe.reset();
+                    lx.seek(size_t(p));
+                }
+                if (fed) feed_wait(lx, true);  // its data may be longer than the margin
+                Bytes b = lx.bytes();
+                Lexer sub(b, lx.pos());
+                Parser ps(st_, sub, 16);
+                std::vector<DictEntry> ents;
+                bool ok = false;
+                for (int guard = 0; guard < 64; guard++) {
+                    Token t = sub.next();
+                    if (t.t == Tok::Keyword && t.text.sv() == "ID") { ok = true; break; }
+                    if (t.t != Tok::Name) break;
+                    std::string key = decode_name(t.text);
+                    static const std::pair<const char *, const char *> abbr[] = {
+                        {"W", "Width"}, {"H", "Height"}, {"BPC", "BitsPerComponent"}, {"CS", "ColorSpace"},
+                        {"D", "Decode"}, {"DP", "DecodeParms"}, {"F", "Filter"}, {"IM", "ImageMask"}, {"I", "Interpolate"}};
+                    for (auto &ab : abbr) if (key == ab.first) { key = ab.second; break; }
+                    auto v = ps.object();
+                    if (!v) break;
+                    ents.push_back({st_.intern(key), *v});
+                }
+                auto sv = b.sv();
+                size_t ds = std::min(sub.pos() + 1, b.n), at = ds, end = b.n;
+                for (;;) {
+                    size_t e = sv.find("EI", at);
+                    if (e == std::string_view::npos) { lx.seek(b.n); break; }
+                    if (e > 0 && is_white(b.p[e - 1]) && (e + 2 >= b.n || is_white(b.p[e + 2]) || is_delim(b.p[e + 2]))) {
+                        end = e;
+                        lx.seek(e + 2);
+                        break;
+                    }
+                    at = e + 2;
+                }
+                if (ok && end > ds) {
+                    Obj d = st_.add_dict(ents);
+                    Bytes data = b.sub(ds, end - ds);
+                    flush_text();
+                    TRYV(draw_image(d, res, &data));
+                } else {
+                    stats.skipped++;
+                }
+            } else {
+                stats.skipped++;  // text, shadings, marked content: later milestones
+            }
+            nn = 0;
+            nnames = 0;
+        }
+        while (gs_.size() > q_base) gs_.pop_back();  // unbalanced q inside a form or page
+        return true;
+    }
+};
+
+}  // namespace
+
+// Nested-clip pages: big content whose first operators are mostly clips, with no Q early on.
+static bool nested_candidate(Document &doc, const PageInfo &page) {
+    bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+    auto c = doc.get(page.page, doc.store().intern("Contents"));
+    if (c && c->is(Kind::Array) && c->a > 0) c = doc.resolve(doc.store().array(*c)[0]);
+    if (!c || !c->is(Kind::Stream)) { if (tr) fprintf(stderr, "nested: contents not a stream\n"); return false; }
+    auto data = doc.stream_data(*c, 1 << 16, true);
+    if (!data || data->size() < 60000) { if (tr) fprintf(stderr, "nested: small/broken stream %d\n", data ? int(data->size()) : -1); return false; }
+    Lexer lx(Bytes{data->data(), data->size()});
+    int kws = 0, clips = 0;
+    for (Token t; (t = lx.next()).t != Tok::End && kws < 256;) {
+        if (t.t != Tok::Keyword) continue;
+        kws++;
+        auto k = t.text.sv();
+        if (k == "Q" || k == "BT" || k == "Do" || k == "sh" || k == "gs") { if (tr) fprintf(stderr, "nested: early %.*s\n", int(k.size()), k.data()); return false; }
+        if (k == "W" || k == "W*") clips++;
+    }
+    if (tr) fprintf(stderr, "nested: %d clips in %d ops\n", clips, kws);
+    return clips >= 8;
+}
+
+Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &base, Canvas &cv) {
+    if (!getenv("PARROCHA_NONESTED") && nested_candidate(doc, page)) {
+        Interp nin(doc, cv);
+        auto r = nin.try_nested(page, base);
+        if (r && *r) return nin.stats;
+    }
+    Interp in(doc, cv);
+    TRYV(in.run_page(page, base));
+    return in.stats;
+}
+
+}  // namespace parrocha
