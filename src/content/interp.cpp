@@ -2613,16 +2613,17 @@ private:
                             float lo = clo[r * size_t(nck) + size_t(k)], hi = chi[r * size_t(nck) + size_t(k)];
                             if (!(hi >= float(ylo) && lo <= float(yhi) + 1.f)) continue;  // all-NaN chunks draw nothing anyway
                             visited += u64(std::min(vpr - 1, (k + 1) * CW) - k * CW) * 2;
-                            V p0, r0, p1, r1;
-                            vtx(pb + size_t(k * CW), p0);
-                            vtx(rb + size_t(k * CW), r0);
+                            V P[2], R[2];
+                            int cu = 0;
+                            vtx(pb + size_t(k * CW), P[0]);
+                            vtx(rb + size_t(k * CW), R[0]);
                             for (i64 i = k * CW; i < std::min(vpr - 1, (k + 1) * CW); i++) {
-                                vtx(pb + size_t(i + 1), p1);
-                                vtx(rb + size_t(i + 1), r1);
-                                tri_band(p0, p1, r0, ylo, yhi);
-                                tri_band(p1, r1, r0, ylo, yhi);
-                                p0 = p1;
-                                r0 = r1;
+                                const int nx = cu ^ 1;
+                                vtx(pb + size_t(i + 1), P[nx]);
+                                vtx(rb + size_t(i + 1), R[nx]);
+                                tri_band(P[cu], P[nx], R[cu], ylo, yhi);
+                                tri_band(P[nx], R[nx], R[cu], ylo, yhi);
+                                cu = nx;
                             }
                         }
                     }
@@ -2637,16 +2638,18 @@ private:
                         if (!(hi >= float(ylo) && lo <= float(yhi) + 1.f)) continue;  // all-NaN chunks draw nothing anyway
                         visited += u64(std::min(vpr - 1, (k + 1) * CW) - k * CW) * 2;
                         const i64 ie = std::min(vpr - 1, (k + 1) * CW);
-                        V p1, r1, p0, r0;
-                        vtx(pb + size_t(ie), p1);
-                        vtx(rb + size_t(ie), r1);
+                        // Two vertex slots per row, alternating (no struct copies between steps).
+                        V P[2], R[2];
+                        int cu = 0;
+                        vtx(pb + size_t(ie), P[0]);
+                        vtx(rb + size_t(ie), R[0]);
                         for (i64 i = ie - 1; i >= k * CW; i--) {
-                            vtx(pb + size_t(i), p0);
-                            vtx(rb + size_t(i), r0);
-                            left -= tri_band(p1, r1, r0, ylo, yhi, true);
-                            left -= tri_band(p0, p1, r0, ylo, yhi, true);
-                            p1 = p0;
-                            r1 = r0;
+                            const int nx = cu ^ 1;
+                            vtx(pb + size_t(i), P[nx]);
+                            vtx(rb + size_t(i), R[nx]);
+                            left -= tri_band(P[cu], R[cu], R[nx], ylo, yhi, true);
+                            left -= tri_band(P[nx], P[cu], R[nx], ylo, yhi, true);
+                            cu = nx;
                         }
                         if (!left) break;
                     }
