@@ -140,9 +140,66 @@ void flatten_visit(const Path &p, const Mat &m, double tol, Move &&move, Line &&
     flatten_visit_range(p, m, tol, 0, p.verbs.size(), 0, move, line, close);
 }
 
+// A big path flattens in pieces on the pool: it is cut only at a Move (which resets the walk), each piece
+// flattens on its own and the pieces are joined in order, so the points, subpaths, closed flags and bounds are
+// those of one walk. PARROCHA_NOPARFLATTEN=1 flattens in one walk.
+static bool flatten_parallel(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bool> *closed) {
+    static const bool off = getenv("PARROCHA_NOPARFLATTEN") != nullptr;
+    const size_t nv = p.verbs.size();
+    const unsigned hw = cpu_count();
+    if (off || nv < (size_t(1) << 18) || hw < 2 || p.verbs[0] != Verb::Move) return false;
+    const unsigned np = std::min(hw, 16u);
+    // Cut points: the first Move at or after each i·nv/np, with the point index there.
+    std::vector<size_t> cv{0}, ck{0};
+    {
+        size_t k = 0, want = 1;
+        for (size_t v = 0; v < nv && want < np; v++) {
+            if (v >= want * nv / np && p.verbs[v] == Verb::Move && v > cv.back()) {
+                cv.push_back(v);
+                ck.push_back(k);
+                want++;
+                while (want < np && want * nv / np <= v) want++;
+            }
+            k += p.verbs[v] == Verb::Cubic ? 3 : p.verbs[v] == Verb::Close ? 0 : 1;
+        }
+    }
+    const size_t nc = cv.size();
+    if (nc < 2) return false;
+    cv.push_back(nv);
+    struct Piece { Polys q; std::vector<bool> cl; };
+    std::vector<Piece> pc(nc);
+    Pool::get().parallel_for(int(nc), [&](int i) {
+        Piece &P = pc[size_t(i)];
+        flatten_visit_range(
+            p, m, tol, cv[size_t(i)], cv[size_t(i) + 1], ck[size_t(i)],
+            [&](Pt q) { P.q.move(q); P.cl.push_back(false); },
+            [&](Pt q) { P.q.line(q); },
+            [&] { if (!P.cl.empty()) P.cl.back() = true; });
+    });
+    size_t npts = 0, nst = 0;
+    for (const Piece &P : pc) npts += P.q.pts.size(), nst += P.q.starts.size();
+    out.pts.reserve(npts);
+    out.starts.reserve(nst);
+    if (closed) closed->reserve(nst);
+    for (const Piece &P : pc) {
+        const u32 base = u32(out.pts.size());
+        for (u32 st : P.q.starts) out.starts.push_back(base + st);
+        out.pts.insert(out.pts.end(), P.q.pts.begin(), P.q.pts.end());
+        if (closed) closed->insert(closed->end(), P.cl.begin(), P.cl.end());
+        const Rect &b = P.q.bbox;  // per coordinate, as add() over the piece's points would have gone on
+        Rect &o = out.bbox;
+        o.x0 = b.x0 < o.x0 ? b.x0 : o.x0;
+        o.y0 = b.y0 < o.y0 ? b.y0 : o.y0;
+        o.x1 = b.x1 > o.x1 ? b.x1 : o.x1;
+        o.y1 = b.y1 > o.y1 ? b.y1 : o.y1;
+    }
+    return true;
+}
+
 void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bool> *closed = nullptr) {
     out.clear();
     if (closed) closed->clear();
+    if (p.pts.size() < (size_t(1) << 32) && flatten_parallel(p, m, tol, out, closed)) return;
     flatten_visit(
         p, m, tol,
         [&](Pt q) {
