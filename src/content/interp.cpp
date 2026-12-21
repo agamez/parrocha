@@ -125,6 +125,32 @@ void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bo
     }
 }
 
+// Points flatten(p, m, tol) emits, for reserving (same segment counts).
+size_t flatten_count(const Path &p, const Mat &m, double tol) {
+    size_t k = 0, n_out = 0;
+    Pt last{};
+    for (Verb v : p.verbs) {
+        switch (v) {
+        case Verb::Move: last = m.apply(p.pts[k++]); n_out++; break;
+        case Verb::Line: last = m.apply(p.pts[k++]); n_out++; break;
+        case Verb::Cubic: {
+            Pt a = last, b = m.apply(p.pts[k]), c = m.apply(p.pts[k + 1]), d = m.apply(p.pts[k + 2]);
+            k += 3;
+            double ddx = fmax_i(std::fabs(a.x - 2 * b.x + c.x), std::fabs(b.x - 2 * c.x + d.x));
+            double ddy = fmax_i(std::fabs(a.y - 2 * b.y + c.y), std::fabs(b.y - 2 * c.y + d.y));
+            double dd = std::hypot(ddx, ddy);
+            int n = std::clamp(int(std::ceil(std::sqrt(0.75 * dd / tol))), 1, 512);
+            if (!std::isfinite(dd)) n = 1;
+            n_out += size_t(n);
+            last = d;
+            break;
+        }
+        case Verb::Close: break;  // (flatten moves `last` to the subpath start; a reserve estimate is enough here)
+        }
+    }
+    return n_out;
+}
+
 // ------------------------------------------------------------------------------------------ stroker
 
 struct StrokeStyle {
@@ -516,6 +542,11 @@ struct NestedClips {
         float c[3];
         Polys p;
         std::vector<u32> off;     // NB + 1: edge count prefix per band, filled at replay
+        // A clip is logged as its path and matrix and flattened at replay, on the replay's threads (the same
+        // flatten call, so the same polygon).
+        Path path;
+        Mat m;
+        bool lazy = false;
     };
     std::vector<Ev> log;
     size_t log_pts = 0;
@@ -588,7 +619,28 @@ struct NestedClips {
     }
     void set_col(const float c[3]) {
         std::copy(c, c + 3, col);
-        log.push_back(Ev{true, {c[0], c[1], c[2]}, {}, {}});
+        log.push_back(Ev{true, {c[0], c[1], c[2]}, {}, {}, {}, {}, false});
+    }
+    static constexpr double TOL = 0.01;  // flatten tolerance of nested clips
+    // Logs a clip path (user space, device matrix m). The bound grows from the device control points, which
+    // contain the flattened polygon.
+    bool clip_path(const Path &path, const Mat &m) {
+        Rect bb = Rect::none();
+        bool fin = true;
+        for (const Pt &q : path.pts) {
+            Pt d = m.apply(q);
+            if (!(std::isfinite(d.x) && std::isfinite(d.y))) { fin = false; continue; }
+            bb.add(d);
+        }
+        any_clip = true;
+        n_clips++;
+        const double mg = 0.5 / S;
+        // Non-finite points: the bound stays (clips only remove samples; it is still a superset).
+        if (fin && !path.pts.empty()) bound = bound.intersect(Rect{bb.x0 - mg, bb.y0 - mg, bb.x1 + mg, bb.y1 + mg});
+        log.push_back(Ev{false, {}, {}, {}, path, m, true});
+        log_pts += path.pts.size() * 16;  // batch size estimate (a curve flattens to many points)
+        if (log_pts > (size_t(1) << 20)) replay_async();
+        return !bad;
     }
     // Returns false once the clip sequence is known to be outside the model.
     bool clip(const Polys &poly) {
@@ -597,7 +649,7 @@ struct NestedClips {
         const double m = 0.5 / S;
         bound = bound.intersect(Rect{poly.bbox.x0 - m, poly.bbox.y0 - m, poly.bbox.x1 + m, poly.bbox.y1 + m});
         if (!(std::isfinite(poly.bbox.y0) && std::isfinite(poly.bbox.y1))) bound = Rect::none();
-        log.push_back(Ev{false, {}, poly, {}});
+        log.push_back(Ev{false, {}, poly, {}, {}, {}, false});
         log_pts += poly.pts.size();
         if (log_pts > (size_t(1) << 20)) replay_async();
         return !bad;
@@ -736,7 +788,15 @@ struct NestedClips {
             Pool::get().parallel_for(nt, [&](int) {  // counts per band
                 for (size_t e; (e = ne.fetch_add(64)) < L;)
                     for (size_t j = e; j < std::min(L, e + 64); j++)
-                        if (!log[j].is_col) bin(log[j]);
+                        if (!log[j].is_col) {
+                            Ev &ev = log[j];
+                            if (ev.lazy) {
+                                ev.p.pts.reserve(flatten_count(ev.path, ev.m, TOL));
+                                flatten(ev.path, ev.m, TOL, ev.p);
+                                ev.lazy = false;
+                            }
+                            bin(ev);
+                        }
             });
             bed.resize(size_t(NB));
             boff.resize(size_t(NB));
@@ -3466,8 +3526,11 @@ private:
         if (pending_clip_ < 0) return;
         stats.clips++;
         if (nested_) {
-            flatten(path_, g().ctm, 0.01, scratch_);
-            if (!nested_->clip(scratch_)) nested_abort_ = true;
+            static const bool eager = getenv("PARROCHA_NC_EAGER") != nullptr;
+            if (eager) {
+                flatten(path_, g().ctm, NestedClips::TOL, scratch_);
+                if (!nested_->clip(scratch_)) nested_abort_ = true;
+            } else if (!nested_->clip_path(path_, g().ctm)) nested_abort_ = true;
             pending_clip_ = -1;
             return;
         }
