@@ -1,4 +1,5 @@
 #include "type4.hpp"
+#include "a64.hpp"
 
 #include <bit>
 #include <algorithm>
@@ -12,6 +13,7 @@
 #endif
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -462,6 +464,11 @@ struct Program {
     bool brent = false;
     u64 counters = 0;
     u64 passive = 0;  // slots passed through unchanged on both branches and read by nothing
+    // Fused AArch64 kernels over the streaming executor's register file (run_stream<32>), or null: `jpre` runs
+    // `pre` and stores every register it writes; `jthen` runs `then_` and sets slot o to cond != 0 ? out_then[o]
+    // : slot o. Each is checked bit for bit against exec_blk when compiled.
+    void (*jpre)(double *) = nullptr;
+    void (*jthen)(double *) = nullptr;
 };
 
 }  // namespace
@@ -475,7 +482,10 @@ struct Type4::Impl {
     std::vector<double> consts;  // pool, placed at registers [max_regs, max_regs + consts.size())
     std::vector<std::unique_ptr<ModChain>> chains;  // owned here, referenced by IModChain instructions
     bool has_int = false;        // some instructions use the integer register file
+    std::vector<std::unique_ptr<a64::ExecMem>> jit;  // code of the programs' fused kernels
 };
+
+void jit_programs(Type4::Impl &I);  // fills Program::jpre / jthen where possible (AArch64 only)
 
 Type4::Type4() = default;
 Type4::~Type4() = default;
@@ -1079,10 +1089,13 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4: %zu instructions in int32\n", nint);
     }
 
+    jit_programs(I);
     if (getenv("PARROCHA_DUMP4")) {
         for (size_t q = 0; q < I.programs.size(); q++) {
             const Program &pr = I.programs[q];
-            fprintf(stderr, "program %zu: cond r%u\n", q, pr.cond);
+            fprintf(stderr, "program %zu: din %u cond r%u out_then", q, pr.din, pr.cond);
+            for (u16 o : pr.out_then) fprintf(stderr, " r%u", o);
+            fprintf(stderr, "\n");
             const char *names[] = {"pre", "then", "else"};
             int s = 0;
             for (auto *sec : {&pr.pre, &pr.then_, &pr.else_}) {
@@ -1741,6 +1754,227 @@ void exec(const std::vector<Instr> &code, double *R, int n, i32 *RI = nullptr) {
 
 }  // namespace
 
+// ------------------------------------------------------------------------------- fused AArch64 kernels
+//
+// The streaming executor runs each unit as one loop over 32 lanes per instruction, so every operand goes
+// through memory. On AArch64 a program's `pre` and `then` sections are compiled instead to one loop over pairs
+// of lanes that keeps the registers in NEON registers: the same IEEE operations in the same order, no FMA (a
+// product and a sum stay two roundings), so the results are bit-identical. Only the plain double operations
+// below are compiled; anything else keeps the interpreter. Each kernel is run against exec_blk on test values
+// (NaN, infinities, signed zeros, subnormals, ordinary numbers) before it is used, and dropped on any difference.
+// PARROCHA_NOJIT=1 turns it off.
+constexpr int JIT_W = 32;  // the run_stream<W> instance that calls the kernels
+
+#if PARROCHA_A64_JIT
+namespace {
+
+bool jit_op(const Instr &in) {
+    switch (in.op) {
+    case Op::Const: case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::MulAddK: case Op::Lt:
+    case Op::Le: case Op::Eq: case Op::Ne: case Op::Select: case Op::Neg: case Op::Abs: case Op::Sqrt:
+    case Op::Floor: case Op::Trunc:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Compiles `code` for rows of JIT_W doubles starting at x0. pre mode: stores every register written. then mode
+// (out != nullptr): slot o (o < D) = cond != 0 ? reg[out[o]] : slot o. Registers >= cbase are constant rows
+// (the same value in every lane), loaded once. Returns empty code when unsupported.
+std::vector<u32> jit_emit(const std::vector<Instr> &code, size_t NR, u16 cbase, const u16 *out, size_t D, u16 cond) {
+    // v31 = 1.0, v28..v30 scratch; registers are allocated from v0..v7 and v16..v27 (v8..v15 are callee-saved).
+    constexpr int V1 = 31, S0 = 30, S1 = 29, S2 = 28, MAXV = 20;
+    static constexpr int PHYS[MAXV] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
+    constexpr u32 ROW = JIT_W * sizeof(double);
+    if (NR > 255 || code.size() > 4096) return {};
+    for (const Instr &in : code)
+        if (!jit_op(in)) return {};
+    a64::Asm as;
+    std::vector<int> vr(NR, -1);       // register → V register
+    std::vector<u8> written(NR, 0);
+    std::unordered_map<u64, int> imm;  // immediate bits → V register (hoisted)
+    int nv = 0;
+    bool fail = false;
+    std::vector<std::pair<int, u64>> hoist_imm;  // V register, bits
+    std::vector<std::pair<int, u16>> hoist_row;  // V register, constant row
+    auto kimm = [&](double v) {
+        u64 b;
+        std::memcpy(&b, &v, 8);
+        auto it = imm.find(b);
+        if (it != imm.end()) return it->second;
+        if (nv >= MAXV) { fail = true; return 0; }
+        const int pv = PHYS[nv++];
+        imm[b] = pv;
+        hoist_imm.push_back({pv, b});
+        return pv;
+    };
+    a64::Asm bd;  // loop body, appended to `as` after the prologue
+    auto use = [&](u16 r) {  // V register holding register r, loading a live-in row on first use
+        if (r >= NR) { fail = true; return 0; }
+        if (vr[r] >= 0) return vr[r];
+        if (nv >= MAXV) { fail = true; return 0; }
+        vr[r] = PHYS[nv++];
+        if (r >= cbase) hoist_row.push_back({vr[r], r});
+        else bd.ldr_q(vr[r], 0, u32(r) * ROW);
+        return vr[r];
+    };
+    auto def = [&](u16 r) {  // V register to write register r into
+        if (r >= NR) { fail = true; return 0; }
+        written[r] = 1;
+        if (vr[r] >= 0) return vr[r];
+        if (nv >= MAXV) { fail = true; return 0; }
+        return vr[r] = PHYS[nv++];
+    };
+    for (const Instr &in : code) {
+        auto opb = [&] { return in.bimm ? kimm(in.kb) : use(in.b); };
+        switch (in.op) {
+        case Op::Const: { const int k = kimm(in.k); bd.mov(def(in.dst), k); break; }
+        case Op::Add: { const int a = use(in.a), b = opb(); bd.fadd(def(in.dst), a, b); break; }
+        case Op::Sub: { const int a = use(in.a), b = opb(); bd.fsub(def(in.dst), a, b); break; }
+        case Op::Mul: { const int a = use(in.a), b = opb(); bd.fmul(def(in.dst), a, b); break; }
+        case Op::Div: { const int a = use(in.a), b = opb(); bd.fdiv(def(in.dst), a, b); break; }
+        case Op::MulAddK: {
+            const int a = use(in.a), b = use(in.b), k = kimm(in.kb);
+            bd.fmul(S0, a, b);
+            bd.fadd(def(in.dst), S0, k);
+            break;
+        }
+        case Op::Lt: { const int a = use(in.a), b = opb(); bd.fcmgt(S0, b, a); bd.and_(def(in.dst), S0, V1); break; }
+        case Op::Le: { const int a = use(in.a), b = opb(); bd.fcmge(S0, b, a); bd.and_(def(in.dst), S0, V1); break; }
+        case Op::Eq: { const int a = use(in.a), b = use(in.b); bd.fcmeq(S0, a, b); bd.and_(def(in.dst), S0, V1); break; }
+        case Op::Ne: {
+            const int a = use(in.a), b = use(in.b);
+            bd.fcmeq(S0, a, b);
+            bd.mvn(S0, S0);
+            bd.and_(def(in.dst), S0, V1);
+            break;
+        }
+        case Op::Select: {  // a != 0 ? b : c (NaN != 0)
+            const int a = use(in.a), b = use(in.b), c = use(in.c);
+            bd.fcmeq0(S0, a);
+            bd.mvn(S0, S0);
+            bd.bsl(S0, b, c);
+            bd.mov(def(in.dst), S0);
+            break;
+        }
+        case Op::Neg: { const int a = use(in.a); bd.fneg(def(in.dst), a); break; }
+        case Op::Abs: { const int a = use(in.a); bd.fabs(def(in.dst), a); break; }
+        case Op::Sqrt: { const int a = use(in.a); bd.fsqrt(def(in.dst), a); break; }
+        case Op::Floor: { const int a = use(in.a); bd.frintm(def(in.dst), a); break; }
+        case Op::Trunc: { const int a = use(in.a); bd.frintz(def(in.dst), a); break; }
+        default: return {};
+        }
+        if (fail) return {};
+    }
+    if (!out) {
+        for (size_t r = 0; r < NR; r++)
+            if (written[r]) bd.str_q(vr[r], 0, u32(r) * ROW);
+    } else {
+        // Every value is in a register before the first store (an output may be a slot stored earlier).
+        std::vector<int> nw(D), old(D);
+        for (size_t o = 0; o < D; o++) nw[o] = use(out[o]);
+        for (size_t o = 0; o < D; o++) old[o] = use(u16(o));
+        const int c = use(cond);
+        if (fail) return {};
+        for (size_t o = 0; o < D; o++)
+            if (written[o]) return {};  // a then section never writes an input slot; refuse rather than guess
+        if (written[cond]) return {};   // the condition must be the one `pre` computed (single-program path)
+        bd.fcmeq0(S1, c);
+        bd.mvn(S1, S1);  // cond != 0
+        for (size_t o = 0; o < D; o++) {
+            bd.mov(S2, S1);
+            bd.bsl(S2, nw[o], old[o]);
+            bd.str_q(S2, 0, u32(o) * ROW);
+        }
+    }
+    // Prologue: 1.0, immediates and constant rows; then the loop over JIT_W / 2 pairs of lanes.
+    const double one = 1.0;
+    u64 ob;
+    std::memcpy(&ob, &one, 8);
+    as.mov_imm64(9, ob);
+    as.dup_x(V1, 9);
+    for (auto [v, b] : hoist_imm) { as.mov_imm64(9, b); as.dup_x(v, 9); }
+    for (auto [v, r] : hoist_row) as.ldr_q(v, 0, u32(r) * ROW);
+    as.movz(1, JIT_W / 2, 0);
+    const size_t loop = as.w.size();
+    as.w.insert(as.w.end(), bd.w.begin(), bd.w.end());
+    as.add_imm(0, 0, 16);
+    as.subs_imm(1, 1, 1);
+    as.bne_to(loop);
+    as.ret();
+    return as.w;
+}
+
+// Test register file: every lane a different mix of awkward and ordinary values; constant rows uniform.
+void jit_fill(std::vector<double> &R, size_t NR, u16 cbase, const std::vector<double> &consts, u32 seed) {
+    static const double special[] = {0.0, -0.0, 1.0, -1.0, 2.0, 0.5, 4.0, 1e-310, -1e-310, 1e300, -1e300,
+                                     std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                                     std::numeric_limits<double>::quiet_NaN(), 3.75, -2.25};
+    u64 x = 0x9E3779B97F4A7C15ull ^ seed;
+    for (size_t r = 0; r < NR; r++)
+        for (int j = 0; j < JIT_W; j++) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            double v = (x & 3) == 0 ? special[(x >> 8) % 16] : (double(int64_t(x >> 11) % 2000001) - 1000000.0) / 4096.0;
+            R[r * JIT_W + j] = v;
+        }
+    for (size_t c = 0; c < consts.size() && cbase + c < NR; c++) std::fill_n(R.data() + (cbase + c) * JIT_W, JIT_W, consts[c]);
+}
+
+bool same_bits(const double *a, const double *b, size_t n) { return std::memcmp(a, b, n * sizeof(double)) == 0; }
+
+}  // namespace
+#endif
+
+void jit_programs(Type4::Impl &I) {
+#if PARROCHA_A64_JIT
+    static const bool off = getenv("PARROCHA_NOJIT") != nullptr;
+    static const bool traza = getenv("PARROCHA_TRAZA") != nullptr;
+    if (off || I.has_int) return;
+    const size_t NR = size_t(I.max_regs) + I.consts.size();
+    std::vector<double> R1(NR * JIT_W), R2(NR * JIT_W);
+    int npre = 0, nthen = 0, nbad = 0;
+    for (Program &pr : I.programs) {
+        if (!pr.has_if || !pr.identity_on_false || pr.out_then.size() != pr.din) continue;
+        for (int sec = 0; sec < 2; sec++) {
+            const std::vector<Instr> &code = sec == 0 ? pr.pre : pr.then_;
+            if (sec == 0 && code.empty()) continue;
+            std::vector<u32> w = jit_emit(code, NR, I.max_regs, sec == 0 ? nullptr : pr.out_then.data(), pr.din, pr.cond);
+            if (w.empty()) continue;
+            auto mem = std::make_unique<a64::ExecMem>(w);
+            if (!mem->ok()) continue;
+            auto fn = reinterpret_cast<void (*)(double *)>(const_cast<void *>(mem->entry()));
+            bool ok = true;
+            for (u32 seed = 1; seed <= 4 && ok; seed++) {
+                jit_fill(R1, NR, I.max_regs, I.consts, seed);
+                R2 = R1;
+                if (sec == 0) {
+                    exec_blk<JIT_W>(code, R1.data(), 0, JIT_W, nullptr);
+                    fn(R2.data());
+                    ok = same_bits(R1.data(), R2.data(), NR * JIT_W);
+                } else {
+                    std::vector<double> c(R1.begin() + size_t(pr.cond) * JIT_W, R1.begin() + size_t(pr.cond + 1) * JIT_W);
+                    exec_blk<JIT_W>(code, R1.data(), 0, JIT_W, nullptr);
+                    std::vector<double> st(pr.din * JIT_W);
+                    for (size_t o = 0; o < pr.din; o++)
+                        for (int j = 0; j < JIT_W; j++)
+                            st[o * JIT_W + j] = c[j] != 0 ? R1[size_t(pr.out_then[o]) * JIT_W + j] : R1[o * JIT_W + j];
+                    fn(R2.data());
+                    ok = same_bits(st.data(), R2.data(), pr.din * JIT_W);
+                }
+            }
+            if (!ok) { nbad++; continue; }
+            (sec == 0 ? pr.jpre : pr.jthen) = fn;
+            (sec == 0 ? npre : nthen)++;
+            I.jit.push_back(std::move(mem));
+        }
+    }
+    if (traza) fprintf(stderr, "type4 jit: %d pre, %d then kernels; %d rejected by the check\n", npre, nthen, nbad);
+#else
+    (void)I;
+#endif
+}
+
 // Streaming execution of a run of `count` units of one Brent-eligible program (q = 1) whose else branch is the
 // identity. A group of W slots holds lanes in an L1-resident register file; each lane iterates on its own and
 // leaves the group when its condition turns false (its state is then final: every later unit is the identity),
@@ -1794,7 +2028,8 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             // One program: a false condition means a final state now (retired before `then`); every slot left is
             // true, or empty with garbage that is never read, so the outputs need no blend.
             const Program *pr = prs[0];
-            exec_blk<W>(pr->pre, R, 0, W, nullptr);
+            if (W == JIT_W && pr->jpre) pr->jpre(R);
+            else exec_blk<W>(pr->pre, R, 0, W, nullptr);
             const double *c = R + size_t(pr->cond) * W;
             int anyz = 0;
             for (int j = 0; j < W; j++) anyz |= int(c[j] == 0);
@@ -1802,12 +2037,17 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 for (int j = 0; j < W; j++)
                     if (lane[j] >= 0 && c[j] == 0) retire(j);
             if (live == 0) continue;
-            exec_blk<W>(pr->then_, R, 0, W, nullptr);
-            for (size_t o = 0; o < D; o++) std::memcpy(st.data() + o * W, R + size_t(pr->out_then[o]) * W, sizeof(double) * W);
-            std::memcpy(R, st.data(), sizeof(double) * D * W);
+            if (W == JIT_W && pr->jthen) {
+                pr->jthen(R);  // slots of retired lanes (cond 0) keep their state: they are never read again
+            } else {
+                exec_blk<W>(pr->then_, R, 0, W, nullptr);
+                for (size_t o = 0; o < D; o++) std::memcpy(st.data() + o * W, R + size_t(pr->out_then[o]) * W, sizeof(double) * W);
+                std::memcpy(R, st.data(), sizeof(double) * D * W);
+            }
             std::fill_n(took, W, u8(1));
         } else for (const Program *pr : prs) {
-            exec_blk<W>(pr->pre, R, 0, W, nullptr);
+            if (W == JIT_W && pr->jpre) pr->jpre(R);
+            else exec_blk<W>(pr->pre, R, 0, W, nullptr);
             const double *c = R + size_t(pr->cond) * W;
             int nt = 0;
             for (int j = 0; j < W; j++) {
@@ -1816,6 +2056,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 nt += t;
             }
             if (!nt) continue;  // identity in every slot
+            if (W == JIT_W && pr->jthen) { pr->jthen(R); continue; }
             exec_blk<W>(pr->then_, R, 0, W, nullptr);
             for (size_t o = 0; o < D; o++) {
                 const double *t = R + size_t(pr->out_then[o]) * W, *e = R + o * W;
