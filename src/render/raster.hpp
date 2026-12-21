@@ -4,6 +4,7 @@
 // O(spans), and painting an opaque span over the previous opaque span of the same row is O(changed pixels)
 // thanks to one deferred solid run per row. Nested clips + full-page fills (thousands of layers) stay cheap.
 #pragma once
+#include <cstring>
 #include <functional>
 #include <thread>
 #include <memory>
@@ -80,6 +81,13 @@ struct Canvas {
     // Same result as paint(rasterize(p, rule, w, h), color, alpha, clip), but may be deferred: queued fills are
     // rasterised in parallel and painted in order before any other change to (or read of) the canvas.
     void fill(const Polys &p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip);
+    // Whether a fill of this colour would continue the current same-colour run (see drain); note_colour records a
+    // fill painted outside fill() (a rectangle) as the last one.
+    bool joins_run(const float color[3]) const {
+        return !q_.empty() ? std::memcmp(q_.back().c, color, sizeof q_.back().c) == 0
+                           : std::memcmp(last_small_c_, color, sizeof last_small_c_) == 0;
+    }
+    void note_colour(const float color[3]) { std::memcpy(last_small_c_, color, sizeof last_small_c_); }
     void drain();
 
 private:

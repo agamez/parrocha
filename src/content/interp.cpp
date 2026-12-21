@@ -3192,6 +3192,13 @@ private:
         }
         if (rect_mask(p, small_m_)) {
             if (op_prof_) rect_hits_++;
+            // A rectangle continuing a run of its colour goes with the run (abutting edges join without a seam).
+            static const bool no_rect_run = getenv("PARROCHA_NORECTRUN") != nullptr;
+            if (!no_rect_run && !small_m_.spans.empty() && cv_.joins_run(col)) {
+                cv_.fill(p, rule, col, alpha, clip);
+                return;
+            }
+            cv_.note_colour(col);
             if (!small_m_.spans.empty()) cv_.paint(small_m_, col, alpha, clip.get());
             return;
         }
