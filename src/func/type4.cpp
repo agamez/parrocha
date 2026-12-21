@@ -39,6 +39,7 @@ enum class Op : u8 {
     IMulAddAddModK,  // RI[d] = (RI[c] + RI[a]·RI[b] + kb) mod k: an IMulAddK whose result only feeds the next IAddModK
     ICvi,  // RI[d] = trunc(R[a])
     IToD,  // R[d] = RI[a]
+    IModChain,  // a run of IMulAddAddModK with one small odd modulus, in int16 Montgomery form (see ModChain)
 };
 
 bool commutative(Op o) {
@@ -387,6 +388,26 @@ double eval1(Op op, double x, double y, double z) {
 
 // ------------------------------------------------------------------------------------------ programs
 
+using i16 = int16_t;
+// A run of RI[d] = (RI[c] + RI[a]·RI[b] + kb) mod p (dividends proven >= 0, so every result is canonical), p odd
+// and small. The run's registers are moved once into int16 Montgomery form x·2^16 mod p (centred), each step is
+// d = reduce(mont(a·b) + K + c) on 16-bit lanes (16 per AVX2 op, no int32 multiplies, no float quotient), and the
+// registers the run writes are moved back to canonical [0, p). Exact: every step is the same residue mod p, and
+// the bounds (|value| <= red_max after each reduce, |a·b| < p·2^15 for the Montgomery step, sums inside int16)
+// are certified when the chain is built, by trying every int16 input of the reduction.
+struct ModChain {
+    i32 p = 0;
+    i16 qinv = 0;          // p^-1 mod 2^16 (signed)
+    i16 V = 0;             // Barrett: q = ((s·V >> 16) + (1 << (sh - 1))) >> sh ~ round(s / p)
+    int sh = 0;
+    i64 r_mod = 0;         // 2^16 mod p
+    i64 rinv = 0;          // 2^-16 mod p
+    std::vector<u16> regs;     // registers the run touches (local index = position)
+    std::vector<u8> in, out;   // per local register: read before written / written
+    struct Step { u8 d, a, b, c; i16 K; };
+    std::vector<Step> steps;
+};
+
 struct Instr {
     Op op;
     u16 dst, a, b, c;  // registers
@@ -394,6 +415,7 @@ struct Instr {
     bool bimm = false;  // operand b is the scalar kb (keeps the constant pool out of the cache)
     bool nonneg = false;  // IModK / IAddModK: the dividend is proven >= 0 (two of the four fix-ups suffice)
     double kb = 0;
+    const ModChain *chain = nullptr;  // IModChain
 };
 
 struct Program {
@@ -420,6 +442,7 @@ struct Type4::Impl {
     u16 max_regs = 0;
     u16 max_depth = 0;
     std::vector<double> consts;  // pool, placed at registers [max_regs, max_regs + consts.size())
+    std::vector<std::unique_ptr<ModChain>> chains;  // owned here, referenced by IModChain instructions
     bool has_int = false;        // some instructions use the integer register file
 };
 
@@ -898,6 +921,109 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
                 if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4: %zu multiply-add-mod triples fused\n", nf);
             }
         }
+        // Runs of IMulAddAddModK with one small odd modulus become one IModChain (int16 Montgomery lanes).
+        static const bool nochain = getenv("PARROCHA_NOMODCHAIN") != nullptr;
+        if (nint > 0 && !nochain) {
+            auto build = [](i32 p) -> std::unique_ptr<ModChain> {
+                if (p < 3 || p > 16381 || !(p & 1)) return nullptr;
+                auto C = std::make_unique<ModChain>();
+                C->p = p;
+                u16 inv = 1;
+                for (int it = 0; it < 5; it++) inv = u16(inv * u16(2 - u16(u32(p) * inv)));
+                if (u16(u32(p) * inv) != 1) return nullptr;
+                C->qinv = i16(inv);
+                int sh = 0;
+                while (sh < 15 && std::llround(std::ldexp(1.0, 16 + sh + 1) / p) <= 32767) sh++;
+                if (sh < 1) return nullptr;
+                C->sh = sh;
+                C->V = i16(std::llround(std::ldexp(1.0, 16 + sh) / p));
+                C->r_mod = (i64(1) << 16) % p;
+                // 2^-16 mod p by extended Euclid
+                i64 a0 = C->r_mod, m0 = p, x0 = 1, x1 = 0;
+                while (m0) { i64 q = a0 / m0, t = a0 - q * m0; a0 = m0; m0 = t; t = x0 - q * x1; x0 = x1; x1 = t; }
+                if (a0 != 1) return nullptr;
+                C->rinv = ((x0 % p) + p) % p;
+                // Certify: inputs of the reduction are sums r + K + c with |r| < p, |K| <= p/2, |c| <= red_max.
+                const i32 half = p / 2;
+                i32 red_max = half + 1;
+                for (int pass = 0; pass < 4; pass++) {
+                    const i32 smax = (p - 1) + half + red_max;
+                    if (smax > 32767) return nullptr;
+                    i32 worst = 0;
+                    for (i32 sv = -smax; sv <= smax; sv++) {
+                        const i16 x = i16(sv);
+                        const i16 h = i16((i32(x) * C->V) >> 16);
+                        const i16 q = i16((h + (1 << (sh - 1))) >> sh);
+                        const i32 r = i32(i16(x - i16(i32(q) * p)));
+                        if (r != sv - q * p) return nullptr;  // wrapped
+                        worst = std::max(worst, std::abs(r));
+                    }
+                    if (worst <= red_max) break;
+                    red_max = worst;
+                    if (pass == 3) return nullptr;
+                }
+                if (double(red_max) * red_max >= double(p) * 32768.0) return nullptr;
+                return C;
+            };
+            std::vector<Instr> f;
+            f.reserve(outv.size());
+            size_t nchains = 0, nsteps = 0;
+            for (size_t i = 0; i < outv.size();) {
+                const Instr &x = outv[i];
+                auto ok = [&](const Instr &y) {
+                    return y.op == Op::IMulAddAddModK && y.nonneg && y.k == x.k && y.kb == std::trunc(y.kb) && std::fabs(y.kb) < 1e9;
+                };
+                size_t j = i;
+                if (x.op == Op::IMulAddAddModK && x.k == std::trunc(x.k) && std::fabs(x.k) < 1e6)
+                    while (j < outv.size() && ok(outv[j])) j++;
+                std::unique_ptr<ModChain> C;
+                if (j - i >= 16) C = build(i32(x.k));
+                if (C) {
+                    std::vector<int> loc(65536, -1);
+                    bool fits = true;
+                    auto L = [&](u16 r, bool write) -> u8 {
+                        if (loc[r] < 0) {
+                            if (C->regs.size() >= 32) { fits = false; return 0; }
+                            loc[r] = int(C->regs.size());
+                            C->regs.push_back(r);
+                            C->in.push_back(!write);
+                            C->out.push_back(0);
+                        }
+                        if (write) C->out[size_t(loc[r])] = 1;
+                        return u8(loc[r]);
+                    };
+                    const i64 p = C->p;
+                    for (size_t k = i; k < j && fits; k++) {
+                        const Instr &y = outv[k];
+                        ModChain::Step st;
+                        st.a = L(y.a, false); st.b = L(y.b, false); st.c = L(y.c, false); st.d = L(y.dst, true);
+                        i64 km = ((i64(y.kb) % p) + p) % p * C->r_mod % p;  // kb·2^16 mod p, centred
+                        if (km > p / 2) km -= p;
+                        st.K = i16(km);
+                        C->steps.push_back(st);
+                    }
+                    if (fits) {
+                        Instr z{};
+                        z.op = Op::IModChain;
+                        z.dst = x.dst; z.a = x.a; z.b = x.b; z.c = x.c;
+                        z.k = x.k;
+                        z.chain = C.get();
+                        I.chains.push_back(std::move(C));
+                        f.push_back(z);
+                        nchains++;
+                        nsteps += j - i;
+                        i = j;
+                        continue;
+                    }
+                }
+                for (size_t k = i; k < std::max(j, i + 1); k++) f.push_back(outv[k]);
+                i = std::max(j, i + 1);
+            }
+            if (nchains) {
+                outv = std::move(f);
+                if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4: %zu mod chains (%zu steps) in int16 Montgomery form\n", nchains, nsteps);
+            }
+        }
         if (nint > 0) {
             pr.then_ = std::move(outv);
             I.has_int = true;
@@ -1096,6 +1222,74 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
 }
 #endif
 
+// IModChain on lanes [off, off + n) of the integer registers, in sub-blocks of 256 lanes (16 int16 rows of 512 B
+// stay in L1). Lane i of every step reads and writes only lane i: the destination may be an operand.
+#if defined(__clang__)
+#define PARROCHA_LANES_INDEPENDENT _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(__GNUC__)
+#define PARROCHA_LANES_INDEPENDENT _Pragma("GCC ivdep")
+#else
+#define PARROCHA_LANES_INDEPENDENT
+#endif
+[[gnu::noinline]] void run_chain(const ModChain &C, i32 *RI, int off, int n) {
+    constexpr int L = Type4::LANES;
+    constexpr int M = 256;
+    const size_t NR = C.regs.size();
+    alignas(64) i16 reg[32][M];
+    const i64 p = C.p;
+    const i16 P = i16(C.p), QI = C.qinv, V = C.V, RND = i16(1 << (C.sh - 1));
+    const int sh = C.sh;
+    for (int b0 = 0; b0 < n; b0 += M) {
+        const int m = std::min(M, n - b0);
+        for (size_t r = 0; r < NR; r++) {
+            i16 *g = reg[r];
+            if (!C.in[r]) { std::fill_n(g, M, i16(0)); continue; }
+            const i32 *src = RI + size_t(C.regs[r]) * L + off + b0;
+            for (int i = 0; i < m; i++) {
+                i64 v = ((i64(src[i]) % p) + p) % p * C.r_mod % p;
+                if (v > p / 2) v -= p;
+                g[i] = i16(v);
+            }
+            for (int i = m; i < M; i++) g[i] = 0;
+        }
+        for (const ModChain::Step &st : C.steps) {
+            const i16 *A = reg[st.a], *B = reg[st.b], *Cc = reg[st.c];
+            i16 *D = reg[st.d];
+            const i16 K = st.K;
+#if PARROCHA_AVX2
+            const __m256i vP = _mm256_set1_epi16(P), vQ = _mm256_set1_epi16(QI), vV = _mm256_set1_epi16(V),
+                          vK = _mm256_set1_epi16(K), vR = _mm256_set1_epi16(RND);
+            for (int i = 0; i < M; i += 16) {
+                const __m256i a = _mm256_load_si256((const __m256i *)(A + i)), b = _mm256_load_si256((const __m256i *)(B + i));
+                const __m256i lo = _mm256_mullo_epi16(a, b), hi = _mm256_mulhi_epi16(a, b);
+                const __m256i hm = _mm256_mulhi_epi16(_mm256_mullo_epi16(lo, vQ), vP);
+                const __m256i sv = _mm256_add_epi16(_mm256_sub_epi16(hi, hm), _mm256_add_epi16(vK, _mm256_load_si256((const __m256i *)(Cc + i))));
+                const __m256i q = _mm256_srai_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), sh);
+                _mm256_store_si256((__m256i *)(D + i), _mm256_sub_epi16(sv, _mm256_mullo_epi16(q, vP)));
+            }
+#else
+            PARROCHA_LANES_INDEPENDENT
+            for (int i = 0; i < M; i++) {
+                const i32 t = i32(A[i]) * i32(B[i]);
+                const i16 lo = i16(t), hi = i16(t >> 16);
+                const i16 mq = i16(i32(lo) * i32(QI));
+                const i16 hm = i16((i32(mq) * i32(P)) >> 16);
+                const i16 sv = i16(hi - hm + K + Cc[i]);
+                const i16 h = i16((i32(sv) * i32(V)) >> 16);
+                const i16 q = i16((h + RND) >> sh);
+                D[i] = i16(sv - q * P);
+            }
+#endif
+        }
+        for (size_t r = 0; r < NR; r++) {
+            if (!C.out[r]) continue;
+            const i16 *g = reg[r];
+            i32 *dst = RI + size_t(C.regs[r]) * L + off + b0;
+            for (int i = 0; i < m; i++) dst[i] = i32((((i64(g[i]) % p) + p) % p) * C.rinv % p);
+        }
+    }
+}
+
 // One block of lanes [off, off + n): every instruction is elementwise, so blocks are independent.
 void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI) {
     constexpr int L = Type4::LANES;
@@ -1122,6 +1316,7 @@ void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI
                 break;
             }
             case Op::INeg: for (int i = 0; i < n; i++) d[i] = -a[i]; break;
+            case Op::IModChain: run_chain(*in.chain, RI, off, n); break;
             case Op::IMulAddAddModK: {
                 const i32 B = i32(in.k); const float invf = float(1.0 / in.k), invdn = float((1.0 / in.k) * (1.0 - 0x1p-21));
                 const i32 *c = RI + size_t(in.c) * L + off;

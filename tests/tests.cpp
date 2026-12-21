@@ -5,6 +5,7 @@
 #include "../src/filter/inflate.hpp"
 #include "../src/syntax/lexer.hpp"
 #include "../src/content/tokpipe.hpp"
+#include "../src/func/type4.hpp"
 #include <random>
 #include <string>
 
@@ -122,7 +123,48 @@ static void token_pipe() {
     }
 }
 
+// Type 4 runs of (b·b + K + a) mod p (the int16 Montgomery chains) against a direct evaluation.
+static void type4_mod_chain() {
+    std::mt19937 rng(7);
+    for (int p : {4093, 16381, 101, 7919, 3}) {
+        std::vector<int> K(40);
+        std::string code = "{ cvi exch cvi exch\n";
+        for (int &k : K) {
+            k = int(rng() % 100000);
+            code += "dup dup mul " + std::to_string(k) + " add 3 2 roll add " + std::to_string(p) + " mod\n";
+        }
+        code += std::to_string(p) + " div exch " + std::to_string(p) + " div exch }";
+        const double dom[4] = {0, 2000, 0, 2000};
+        auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 2, 2, dom);
+        CHECK(f.has_value());
+        if (!f) continue;
+        Type4 &t = **f;
+        for (int i = 0; i < 4; i++) t.range[i] = i & 1 ? 1 : 0;
+        const int n = 1000;
+        std::vector<double> in(size_t(2) * Type4::LANES), out(size_t(2) * Type4::LANES);
+        for (int i = 0; i < n; i++) {
+            in[size_t(i)] = double(rng() % 200000) / 100.0;
+            in[size_t(Type4::LANES) + size_t(i)] = double(rng() % 200000) / 100.0;
+        }
+        auto s = t.make_scratch();
+        t.eval(in.data(), out.data(), n, *s);
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            i64 a = i64(in[size_t(i)]), b = i64(in[size_t(Type4::LANES) + size_t(i)]);
+            for (int k : K) {
+                i64 c = (b * b + k + a) % p;
+                a = b;
+                b = c;
+            }
+            if (out[size_t(i)] != double(a) / p || out[size_t(Type4::LANES) + size_t(i)] != double(b) / p) bad++;
+        }
+        CHECK(bad == 0);
+        if (bad) printf("  mod chain p %d: %d of %d lanes differ\n", p, bad, n);
+    }
+}
+
 int main() {
+    type4_mod_chain();
     token_pipe();
     numbers();
     lexer();
