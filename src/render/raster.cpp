@@ -275,7 +275,9 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
     };
     const bool big_trace = trace && est > 2e6;
     if (acc.stride && !noband && est > 2e6 && y1 - y0 >= 64 && hw > 1) {
-        const int nb = std::min(y1 - y0, int(std::min(hw, 32u)) * 2);
+        // A fixed band count: a band re-derives x at its first row, so the bands, not the threads, set the
+        // result; the same image whatever the core count.
+        const int nb = std::min(y1 - y0, 8);
         std::atomic<int> next{0};
         Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
             for (int k; (k = next.fetch_add(1)) < nb;) {

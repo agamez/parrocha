@@ -39,8 +39,9 @@ Arithmetic gives the same results on every target: no floating-point contraction
 scalar operations in the same order. Only libm calls (`pow`, `exp`, `atan2`...) may differ in the last bit
 between C libraries.
 
-On macOS the rendering threads ask for the user-interactive QoS class, and work is split across the performance
-cores only (`hw.perflevel0.logicalcpu`), so an even split never waits on an efficiency core.
+On macOS the rendering threads ask for the user-interactive QoS class, and work is split across all cores,
+efficiency cores included (work is handed out in small pieces, so a slower core takes fewer). `PARROCHA_PCORES=1`
+keeps to the performance cores (`hw.perflevel0.logicalcpu`); `PARROCHA_THREADS=N` sets the count.
 
 `cmake/aarch64-linux-clang.cmake` cross-compiles for ARM64 Linux, to check ARM builds from an x86-64 machine
 (run the result under `qemu-aarch64`).

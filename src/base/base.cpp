@@ -52,9 +52,11 @@ unsigned cpu_count() {
         unsigned hc = std::max(1u, std::thread::hardware_concurrency());
         if (const char *e = getenv("PARROCHA_THREADS"); e && atoi(e) > 0) return unsigned(atoi(e));
 #if defined(__APPLE__)
+        // All cores by default; PARROCHA_PCORES=1 keeps to the performance cores.
         int p = 0;
         size_t len = sizeof p;
-        if (sysctlbyname("hw.perflevel0.logicalcpu", &p, &len, nullptr, 0) == 0 && p > 0) return std::min(hc, unsigned(p));
+        if (getenv("PARROCHA_PCORES") && sysctlbyname("hw.perflevel0.logicalcpu", &p, &len, nullptr, 0) == 0 && p > 0)
+            return std::min(hc, unsigned(p));
 #endif
         return hc;
     }();
