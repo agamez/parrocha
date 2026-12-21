@@ -5,6 +5,7 @@
 // thanks to one deferred solid run per row. Nested clips + full-page fills (thousands of layers) stay cheap.
 #pragma once
 #include <functional>
+#include <thread>
 #include <memory>
 
 #include "geom.hpp"
@@ -54,6 +55,9 @@ struct Canvas {
     std::vector<float> alpha;  // only for transparent canvases (pattern tiles); empty for pages
 
     Canvas(int w_, int h_, bool transparent = false);
+    ~Canvas();
+    Canvas(const Canvas &) = delete;
+    Canvas &operator=(const Canvas &) = delete;
     // Fills premultiplied RGBA for pixels [x0, x1) of row y (4 floats per pixel).
     using Shader = std::function<void(int y, int x0, int x1, float *rgba)>;
     // Blend mode for paint_shader (ISO 32000 §11.3.5): 0 Normal, 1 Multiply, 2 Screen, 3 Overlay, 4 Darken,
@@ -94,6 +98,7 @@ private:
         float c[3] = {0, 0, 0};
     };
     std::vector<Deferred> def_;
+    std::vector<std::thread> prefault_;  // background threads populating rgb's pages (contents untouched)
     void paint_row(int y, std::span<const Span> spans, const float color[3], float alpha);
     void materialize(int y, i32 a, i32 b);  // writes the deferred colour on [a, b) ∩ deferred
     void shade_row(int y, std::span<const Span> spans, const Shader &sh, float alpha);

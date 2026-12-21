@@ -8,6 +8,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace parrocha {
 namespace {
@@ -424,7 +427,31 @@ Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)
             d.x1 = w_;
             d.c[0] = d.c[1] = d.c[2] = 1.f;
         }
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+        // Fresh pages fault in on first write, one by one on the interpreting thread (~1 µs each, thousands per
+        // page canvas). Background threads populate them meanwhile; MADV_POPULATE_WRITE leaves contents alone, so
+        // it is safe while the canvas is being painted.
+        static const bool no_prefault = getenv("PARROCHA_NOPREFAULT") != nullptr;
+        const size_t bytes = rgb.size() * sizeof(float);
+        if (!no_prefault && bytes >= (size_t(4) << 20)) {
+            const uintptr_t pg = 4096, b0 = (reinterpret_cast<uintptr_t>(rgb.data()) + pg - 1) & ~(pg - 1);
+            const uintptr_t b1 = (reinterpret_cast<uintptr_t>(rgb.data()) + bytes) & ~(pg - 1);
+            const int nth = int(std::min<unsigned>(4, std::max(1u, cpu_count() / 2)));
+            if (b1 > b0)
+                for (int t = 0; t < nth; t++) {
+                    uintptr_t a = b0 + ((b1 - b0) / pg * size_t(t) / size_t(nth)) * pg, b = b0 + ((b1 - b0) / pg * size_t(t + 1) / size_t(nth)) * pg;
+                    prefault_.emplace_back([a, b] {
+                        for (uintptr_t p = a; p < b; p += (uintptr_t(1) << 20))
+                            madvise(reinterpret_cast<void *>(p), std::min<uintptr_t>(uintptr_t(1) << 20, b - p), MADV_POPULATE_WRITE);
+                    });
+                }
+        }
+#endif
     }
+}
+
+Canvas::~Canvas() {
+    for (auto &t : prefault_) t.join();
 }
 
 void Canvas::materialize(int y, i32 a, i32 b) {
@@ -458,6 +485,24 @@ void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], f
             d.c[0] = col[0];
             d.c[1] = col[1];
             d.c[2] = col[2];
+            continue;
+        }
+        static const bool nodefblend = getenv("PARROCHA_NODEFBLEND") != nullptr;
+        if (!nodefblend && alpha.empty() && d.x1 > d.x0 && s.x0 <= d.x0 && s.x1 >= d.x1) {
+            // The span covers the whole deferred run with one coverage: the run stays deferred, its colour
+            // blended once (the same arithmetic as each of its pixels); only the span's pixels outside it are written.
+            float *p = rgb.data() + size_t(y) * size_t(w) * 3;
+            for (i32 x = s.x0; x < d.x0; x++) {
+                float *q = p + size_t(x) * 3;
+                q[0] += (col[0] - q[0]) * c; q[1] += (col[1] - q[1]) * c; q[2] += (col[2] - q[2]) * c;
+            }
+            for (i32 x = d.x1; x < s.x1; x++) {
+                float *q = p + size_t(x) * 3;
+                q[0] += (col[0] - q[0]) * c; q[1] += (col[1] - q[1]) * c; q[2] += (col[2] - q[2]) * c;
+            }
+            d.c[0] += (col[0] - d.c[0]) * c;
+            d.c[1] += (col[1] - d.c[1]) * c;
+            d.c[2] += (col[2] - d.c[2]) * c;
             continue;
         }
         if (d.x1 > d.x0 && s.x0 < d.x1 && s.x1 > d.x0) {
