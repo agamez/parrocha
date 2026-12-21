@@ -49,6 +49,34 @@ static void numbers() {
     CHECK(!parse_number(B("1e5"), &is_int, &iv, &rv));  // not PDF syntax
 }
 
+// The lexer's fast number path (8 digits at a time) against parse_number, bit for bit, at every length and cut.
+static void lexer_numbers() {
+    std::mt19937 rng(99);
+    const char *ends[] = {" ", "\n", "/", "[", "(", "", "%", "]"};
+    for (int it = 0; it < 200000; it++) {
+        std::string n;
+        if (rng() % 4 == 0) n += "-+"[rng() % 2];
+        int a = int(rng() % 22), b = rng() % 3 ? int(rng() % 12) : -1;
+        for (int k = 0; k < a; k++) n += char('0' + rng() % 10);
+        if (b >= 0) {
+            n += '.';
+            for (int k = 0; k < b; k++) n += char('0' + rng() % 10);
+        }
+        std::string src = n + ends[rng() % 8];
+        Lexer lx(Bytes{reinterpret_cast<const u8 *>(src.data()), src.size()});
+        Token t = lx.next();
+        bool is_int = false;
+        i64 iv = 0;
+        double rv = 0;
+        const bool ok = parse_number(Bytes{reinterpret_cast<const u8 *>(n.data()), n.size()}, &is_int, &iv, &rv);
+        if (!ok) continue;  // "+", ".", "-." and the like: not numbers either way
+        bool same = std::string(t.text.sv()) == n && (is_int ? t.t == Tok::Int && t.i == iv
+                                                             : t.t == Tok::Real && std::memcmp(&t.r, &rv, 8) == 0);
+        CHECK(same);
+        if (!same) { printf("  number %s\n", n.c_str()); return; }
+    }
+}
+
 static void lexer() {
     Store st;
     const char *src = "<< /Type /Page /Kids [1 0 R 2 0 R] /N#20x (a\\(b\\)c) /H <414> /R 3.5 >>";
@@ -193,6 +221,7 @@ int main() {
     type4_mod_chain();
     token_pipe();
     numbers();
+    lexer_numbers();
     lexer();
     inflate_tests();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);

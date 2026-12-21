@@ -15,7 +15,7 @@ struct Mat {
     Pt apply(Pt p) const { return {a * p.x + c * p.y + e, b * p.x + d * p.y + f}; }
     Pt apply_vec(Pt p) const { return {a * p.x + c * p.y, b * p.x + d * p.y}; }
     // this, then m:  (this * m) in PDF order (cm concatenates as  CTM' = M × CTM).
-    Mat then(const Mat &m) const {
+    [[gnu::always_inline]] Mat then(const Mat &m) const {
         return {a * m.a + b * m.c, a * m.b + b * m.d, c * m.a + d * m.c, c * m.b + d * m.d,
                 e * m.a + f * m.c + m.e, e * m.b + f * m.d + m.f};
     }

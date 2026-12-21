@@ -231,9 +231,21 @@ private:
             const bool cplt = complete && e == n;
             Lexer lx(Bytes{buf_.p, size_t(e)}, size_t(s0));
             u64 x = s1;
-            // A run of numbers is held back (as tokens, from index run0) until the next token: a keyword takes them
-            // into one OpNums token; anything else, or the end of the chunk, lets them through as they were.
-            size_t run0 = 0, nrun = 0;
+            // A run of numbers is held back here until the next token: a keyword takes them into one OpNums token;
+            // anything else, the end of the chunk, or a full buffer lets them through as plain tokens. (Any split
+            // is the same to the interpreter: it appends operands in order.)
+            constexpr size_t RUN = 255;
+            Token run_t[RUN];
+            u64 run_s[RUN], run_e[RUN];
+            size_t nrun = 0;
+            auto flush = [&] {
+                for (size_t k = 0; k < nrun; k++) {
+                    sl.toks.push_back(run_t[k]);
+                    sl.starts.push_back(run_s[k]);
+                    sl.ends.push_back(run_e[k]);
+                }
+                nrun = 0;
+            };
             for (;;) {
                 lx.skip_ws();
                 const u64 st = lx.pos();
@@ -243,30 +255,30 @@ private:
                 if (t.t == Tok::End) { x = st; break; }
                 if (!cplt && lx.pos() >= e) { x = st; break; }  // may be cut short: the consumer re-lexes it
                 if (t.t == Tok::Int || t.t == Tok::Real) {
-                    if (nrun == 0) run0 = sl.toks.size();
+                    if (nrun == RUN) flush();
+                    run_t[nrun] = t;
+                    run_s[nrun] = st;
+                    run_e[nrun] = lx.pos();
                     nrun++;
-                } else if (t.t == Tok::Keyword && nrun > 0 && nrun <= 0xFF) {
+                    continue;
+                }
+                if (t.t == Tok::Keyword && nrun > 0) {
                     const u64 first = sl.nums.size();
-                    for (size_t k = run0; k < run0 + nrun; k++) {
-                        const Token &n = sl.toks[k];
-                        sl.nums.push_back(n.t == Tok::Int ? double(n.i) : n.r);
-                    }
-                    const u64 st0 = sl.starts[run0];
-                    sl.toks.resize(run0);
-                    sl.starts.resize(run0);
-                    sl.ends.resize(run0);
+                    for (size_t k = 0; k < nrun; k++) sl.nums.push_back(run_t[k].t == Tok::Int ? double(run_t[k].i) : run_t[k].r);
                     t.t = Tok::OpNums;
                     t.i = i64(u64(nrun) | first << 8);
                     sl.toks.push_back(t);
-                    sl.starts.push_back(st0);
+                    sl.starts.push_back(run_s[0]);
                     sl.ends.push_back(lx.pos());
                     nrun = 0;
                     continue;
-                } else nrun = 0;
+                }
+                flush();
                 sl.toks.push_back(t);
                 sl.starts.push_back(st);
                 sl.ends.push_back(lx.pos());
             }
+            flush();
             sl.x = x;
             {
                 std::lock_guard<std::mutex> lk(mu_);

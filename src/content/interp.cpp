@@ -88,13 +88,16 @@ struct Path {
 // `closed` (optional) receives, per subpath, whether it was explicitly closed.
 // The points flatten() emits, as calls: move(Pt), line(Pt), close() (after a close the current point is the
 // subpath's first point, as in Polys: a line before any move starts the first subpath).
+// flatten_visit_range walks verbs [v0, v1) from point k0; started at a Move (or at 0) it emits what the whole walk
+// emits there, since a Move resets the walk's state.
 template <class Move, class Line, class Close>
-void flatten_visit(const Path &p, const Mat &m, double tol, Move &&move, Line &&line, Close &&close) {
-    size_t k = 0;
+void flatten_visit_range(const Path &p, const Mat &m, double tol, size_t v0, size_t v1, size_t k0, Move &&move, Line &&line,
+                         Close &&close) {
+    size_t k = k0;
     Pt last{}, sub0{};
     bool any = false;
-    for (Verb v : p.verbs) {
-        switch (v) {
+    for (size_t vi = v0; vi < v1; vi++) {
+        switch (p.verbs[vi]) {
         case Verb::Move:
             last = m.apply(p.pts[k++]);
             sub0 = last;
@@ -131,6 +134,10 @@ void flatten_visit(const Path &p, const Mat &m, double tol, Move &&move, Line &&
             break;
         }
     }
+}
+template <class Move, class Line, class Close>
+void flatten_visit(const Path &p, const Mat &m, double tol, Move &&move, Line &&line, Close &&close) {
+    flatten_visit_range(p, m, tol, 0, p.verbs.size(), 0, move, line, close);
 }
 
 void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bool> *closed = nullptr) {
@@ -3811,7 +3818,7 @@ private:
     // caps a degenerate subpath (see Stroker::polyline) is a dot: its disc's ink area in the pixel it sits in.
     static std::optional<SpanMask> hair_mask(const Polys &user, const std::vector<bool> &closed, const Mat &m, double w,
                                              bool round, int W, int H, std::vector<float> &acc, std::vector<u32> &touch) {
-        auto segs = [&](auto &&dep, auto &&dot) {
+        auto segs = [&](auto &&dep, auto &&dot, int) {
             for (size_t i = 0; i < user.subpaths(); i++) {
                 auto sp = user.sub(i);
                 size_t q = 1;
@@ -3824,13 +3831,62 @@ private:
                 if (closed[i] && sp.size() > 2) dep(sp.back(), sp.front());
             }
         };
-        return hair_mask_g(segs, user.pts.size(), m, w, W, H, acc, touch);
+        return hair_mask_g(segs, hair_bands(user.pts.size(), H), m, w, W, H, acc, touch);
     }
     // The same for a path, flattened on the fly (each band walks it; nothing is stored): the segments
     // hair_mask(flatten(p, identity, tol)) would see, in the same order.
     static std::optional<SpanMask> hair_mask_path(const Path &p, double tol, const Mat &m, double w, bool round, int W,
                                                   int H, std::vector<float> &acc, std::vector<u32> &touch) {
-        auto segs = [&](auto &&dep, auto &&dot) {
+        const int nb = hair_bands(p.pts.size(), H);
+        // Each band walks only the subpaths (Move to Move) that may reach its rows: one pass bounds each subpath's
+        // device rows by its points (a curve stays within its control points), with two rows of slack beyond the
+        // band test's own; the walk keeps the path order. A subpath with a non-finite point reaches every band.
+        struct Range { size_t v0 = 0, k0 = 0, v1 = 0; bool any = false; };
+        std::vector<Range> rg(static_cast<size_t>(nb));
+        if (nb > 1) {
+            auto band_of = [&](i64 r) {
+                r = std::clamp<i64>(r, 0, H - 1);
+                int b = int(r * nb / H);
+                while (b > 0 && i64(H) * b / nb > r) b--;
+                while (b + 1 < nb && i64(H) * (b + 1) / nb <= r) b++;
+                return b;
+            };
+            size_t v = 0, k = 0;
+            const size_t nv = p.verbs.size();
+            while (v < nv) {
+                const size_t sv = v, sk = k;
+                double lo = 1e300, hi = -1e300;
+                bool bad = false;
+                do {
+                    const int np = p.verbs[v] == Verb::Cubic ? 3 : p.verbs[v] == Verb::Close ? 0 : 1;
+                    for (int j = 0; j < np; j++, k++) {
+                        const double y = m.b * p.pts[k].x + m.d * p.pts[k].y + m.f;
+                        if (!std::isfinite(y)) bad = true;
+                        lo = y < lo ? y : lo;
+                        hi = y > hi ? y : hi;
+                    }
+                    v++;
+                } while (v < nv && p.verbs[v] != Verb::Move);
+                int b0 = 0, b1 = nb - 1;
+                if (!bad) {
+                    if (hi < lo) continue;  // no points
+                    const double flo = std::floor(lo) - 3, fhi = std::floor(hi) + 3;
+                    if (fhi < 0 || flo >= H) continue;
+                    b0 = band_of(i64(std::max(flo, -1.0)));
+                    b1 = band_of(i64(std::min(fhi, double(H))));
+                }
+                for (int b = b0; b <= b1; b++) {
+                    Range &r = rg[size_t(b)];
+                    if (!r.any) { r.any = true; r.v0 = sv; r.k0 = sk; }
+                    r.v1 = v;
+                }
+            }
+        } else {
+            rg[0] = {0, 0, p.verbs.size(), true};
+        }
+        auto segs = [&](auto &&dep, auto &&dot, int band) {
+            const Range &r = rg[size_t(band)];
+            if (!r.any) return;
             Pt first{}, prev{};
             size_t cnt = 0;
             bool cl = false, moved = false, same = true;
@@ -3838,8 +3894,8 @@ private:
                 if (cl && cnt > 2) dep(prev, first);
                 if (same && round && (cnt >= 2 || cl)) dot(first);
             };
-            flatten_visit(
-                p, Mat{}, tol,
+            flatten_visit_range(
+                p, Mat{}, tol, r.v0, r.v1, r.k0,
                 [&](Pt q) {
                     if (moved) endsub();
                     first = prev = q;
@@ -3860,10 +3916,14 @@ private:
                 });
             if (moved) endsub();
         };
-        return hair_mask_g(segs, p.pts.size(), m, w, W, H, acc, touch);
+        return hair_mask_g(segs, nb, m, w, W, H, acc, touch);
+    }
+    // Row bands for a hairline mask: big paths are deposited band by band in parallel.
+    static int hair_bands(size_t npts, int H) {
+        return npts >= (size_t(1) << 16) && H >= 64 ? int(std::clamp(cpu_count(), 1u, 16u)) : 1;
     }
     template <class Segs>
-    static std::optional<SpanMask> hair_mask_g(Segs &segs, size_t npts, const Mat &m, double w, int W, int H,
+    static std::optional<SpanMask> hair_mask_g(Segs &segs, int nb, const Mat &m, double w, int W, int H,
                                                std::vector<float> &acc, std::vector<u32> &touch) {
         if (acc.size() != size_t(W) * size_t(H)) acc.assign(size_t(W) * size_t(H), 0.f);
         const double det = std::fabs(m.det());
@@ -3917,9 +3977,8 @@ private:
             if (acc[idx] == 0.f) touch.push_back(u32(idx));
             acc[idx] += dot_area;
         };
-        // Big paths: row bands in parallel. Each band walks every segment in order but deposits only in its own
-        // rows, so every pixel adds the same terms in the same order as one pass would.
-        const int nb = npts >= (size_t(1) << 16) && H >= 64 ? int(std::clamp(cpu_count(), 1u, 16u)) : 1;
+        // Big paths: row bands in parallel. Each band walks the segments in order (all those that may reach it) but
+        // deposits only in its own rows, so every pixel adds the same terms in the same order as one pass would.
         auto touches = std::vector<std::vector<u32>>(size_t(nb));
         auto masks = std::vector<SpanMask>(size_t(nb));
         std::vector<char> any(size_t(nb), 0);
@@ -3927,7 +3986,7 @@ private:
             const int ylo = int(i64(H) * k / nb), yhi = int(i64(H) * (k + 1) / nb);
             std::vector<u32> &tc = nb == 1 ? touch : touches[size_t(k)];
             tc.clear();
-            segs([&](Pt ua, Pt ub) { deposit(ua, ub, ylo, yhi, tc); }, [&](Pt uc) { dot(uc, ylo, yhi, tc); });
+            segs([&](Pt ua, Pt ub) { deposit(ua, ub, ylo, yhi, tc); }, [&](Pt uc) { dot(uc, ylo, yhi, tc); }, k);
             if (tc.empty()) return;
             any[size_t(k)] = 1;
             masks[size_t(k)] = touch_mask(tc, acc, W);
