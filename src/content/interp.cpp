@@ -857,7 +857,7 @@ struct PatternCtx {
         u64 off, len;
         int type, W, H;
         double m[6];
-        std::shared_ptr<std::vector<float>> img;
+        std::shared_ptr<std::vector<float, Canvas::NoInit<float>>> img;
         std::shared_ptr<std::vector<u8>> valid;
     };
     std::vector<MeshImg> meshes;
@@ -2487,7 +2487,7 @@ private:
             return true;
         };
         int W = cv_.w, H = cv_.h;
-        std::vector<float> img(size_t(W) * size_t(H) * 3);
+        std::vector<float, Canvas::NoInit<float>> img(size_t(W) * size_t(H) * 3);  // read only where valid: no zero fill
         std::vector<u8> valid(size_t(W) * size_t(H));
         u64 tris = 0;
         // rev: triangles arrive in reverse painter's order, so a pixel already set keeps its value (the last
@@ -2800,7 +2800,7 @@ private:
         if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh type %d: %llu triangles, paint %.3fs\n", type, (unsigned long long)tris, now() - mt2);
         if (!no_mesh_cache && msi.length >= (u64(1) << 20)) {  // only meshes worth keeping
             if (pc_->meshes.size() >= 2) pc_->meshes.erase(pc_->meshes.begin());
-            PatternCtx::MeshImg e{msi.offset, msi.length, type, W, H, {}, std::make_shared<std::vector<float>>(std::move(img)),
+            PatternCtx::MeshImg e{msi.offset, msi.length, type, W, H, {}, std::make_shared<std::vector<float, Canvas::NoInit<float>>>(std::move(img)),
                                   std::make_shared<std::vector<u8>>(std::move(valid))};
             std::memcpy(e.m, mkey, sizeof mkey);
             pc_->meshes.push_back(std::move(e));
@@ -2965,7 +2965,7 @@ private:
         }
         if (x1 <= x0 || y1 <= y0) return true;
         int w = x1 - x0, h = y1 - y0;
-        std::vector<float> img(size_t(w) * size_t(h) * 3);
+        std::vector<float, Canvas::NoInit<float>> img(size_t(w) * size_t(h) * 3);  // read only where valid: no zero fill
         std::vector<u8> valid(size_t(w) * size_t(h));
         std::atomic<int> next_row{0};
         const int batch = fn->batch_hint();
