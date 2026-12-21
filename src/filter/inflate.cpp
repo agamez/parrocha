@@ -890,16 +890,119 @@ struct Dec16 {
         op += len;
         return true;
     }
+
+    // The hot state of run_pair, kept in locals: as members, the bit buffer, count, input pointer and output
+    // position were loaded and stored back at every symbol, a store-to-load round trip on the critical chain.
+    struct Hot {
+        Bits br;
+        size_t op;
+        u16 *out;
+        size_t cap;
+    };
+    [[gnu::always_inline]] inline void load(Hot &h) const { h.br = br; h.op = op; h.out = out; h.cap = v->size(); }
+    [[gnu::always_inline]] inline void save(const Hot &h) { br = h.br; op = h.op; out = h.out; }
+    // The rare paths run on the members, out of line: the locals are copied there and back, never addressed
+    // (a reference, or a struct passed by value, would pin them in memory).
+    [[gnu::noinline]] bool cold_step() { return step(); }
+    [[gnu::noinline]] void cold_refill() { br.refill(); }
+    [[gnu::noinline]] int cold_code(bool litlen) { return decode_slow(br, litlen ? *L : *D); }
+    // step_plain on the locals; block boundaries, stored blocks, the folded tables and growth go through step().
+    [[gnu::always_inline]] inline bool hot_step(Hot &h) {
+        if (!in_block || stored_mode || g_full_tables || h.op + 300 > h.cap) [[unlikely]] {
+            save(h);
+            const bool r = cold_step();
+            load(h);
+            return r;
+        }
+        constexpr u64 MASK = (u64(1) << LUT) - 1;
+        Bits &b = h.br;
+        // Bits::refill is not inlined, and calling it on the locals would pin them in memory: the 8-byte refill
+        // here, the byte-wise tail on the members.
+        auto refill = [&]() __attribute__((always_inline)) {
+            if (b.end - b.p >= 8) [[likely]] {
+                u64 w;
+                std::memcpy(&w, b.p, 8);
+                b.buf |= w << b.cnt;
+                b.p += (63 - b.cnt) >> 3;
+                b.cnt |= 56;
+            } else {
+                br = b;
+                cold_refill();
+                b = br;
+            }
+        };
+        if (b.cnt < 48) {
+            refill();
+            if (b.over()) [[unlikely]] { save(h); res = 0; return false; }
+        }
+        u16 e = L->fast[b.buf & MASK];
+        int sym;
+        if (e & 15) [[likely]] {
+            b.drop(e & 15);
+            sym = e >> 4;
+            if (sym < 256) {
+                h.out[h.op++] = u16(sym);
+                static_assert(LUT * 4 <= 48);
+                for (int k = 0; k < 3; k++) {
+                    u16 e2 = L->fast[b.buf & MASK];
+                    if (!((e2 & 15) && (e2 >> 4) < 256)) break;
+                    b.drop(e2 & 15);
+                    h.out[h.op++] = u16(e2 >> 4);
+                }
+                return true;
+            }
+        } else {
+            br = b;
+            sym = cold_code(true);
+            b = br;
+            if (sym < 0) [[unlikely]] { save(h); res = 0; return false; }
+            if (sym < 256) { h.out[h.op++] = u16(sym); return true; }
+            if (b.cnt < 40) refill();
+        }
+        if (sym == 256) { in_block = false; return true; }
+        sym -= 257;
+        if (sym >= 29) [[unlikely]] { save(h); res = 0; return false; }
+        u32 len = LBASE[sym];
+        if (int le = LEXT[sym]) { len += b.peek(le); b.drop(le); }
+        u16 de = D->fast[b.buf & MASK];
+        int ds;
+        if (de & 15) [[likely]] { b.drop(de & 15); ds = de >> 4; }
+        else {
+            if (b.cnt < 16) refill();
+            br = b;
+            ds = cold_code(false);
+            b = br;
+        }
+        if (ds < 0 || ds >= 30) [[unlikely]] { save(h); res = 0; return false; }
+        if (b.cnt < 13) refill();
+        u32 d = DBASE[ds];
+        if (int dx = DEXT[ds]) { d += b.peek(dx); b.drop(dx); }
+        if (d > h.op) [[unlikely]] { save(h); res = 0; return false; }
+        u16 *o = h.out + h.op;
+        const u16 *src = o - d;
+        if (d >= 8) {
+            for (u32 i = 0; i < len; i += 8) std::memcpy(o + i, src + i, 16);
+        } else {
+            for (u32 i = 0; i < len; i++) o[i] = src[i];
+        }
+        h.op += len;
+        return true;
+    }
 };
 
-void run_pair(Dec16 &a, Dec16 *b) {
+[[gnu::noinline]] void run_pair(Dec16 &a, Dec16 *b) {
+    Dec16::Hot ha, hb{};
+    a.load(ha);
+    if (b) b->load(hb);
     bool on_a = true, on_b = b != nullptr;
     while (on_a && on_b) {
-        on_a = a.step();
-        on_b = b->step();
+        on_a = a.hot_step(ha);
+        on_b = b->hot_step(hb);
     }
-    while (on_a) on_a = a.step();
-    while (on_b) on_b = b->step();
+    while (on_a) on_a = a.hot_step(ha);
+    while (on_b) on_b = b->hot_step(hb);
+    a.save(ha);
+    if (b) b->save(hb);
 }
 
 }  // namespace
