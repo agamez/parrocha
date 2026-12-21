@@ -92,6 +92,8 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   shadings of types 1–7.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
+  When a pattern's step is a whole number of device pixels on both axes (no rotation or shear), one period of
+  pixels is sampled and repeated (`PARROCHA_NOPATPERIOD=1` turns it off).
   Forms and patterns too small to see are drawn once per size and reused.
 - **Memory**: on glibc the command-line tool keeps freed blocks in the heap (mmap threshold 32 MiB, trim
   threshold 1 GiB), so the canvases, textures and masks of one page reuse each other's pages instead of

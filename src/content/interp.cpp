@@ -2163,6 +2163,36 @@ private:
                 }
             };
             double tp0 = now();
+            // Periodic tiling: when one step of the pattern is a whole number of device pixels along each axis
+            // (no rotation or shear), pixel (x + px, y) samples the pattern at the same cell positions as (x, y),
+            // so one period of pixels is sampled and repeated. The repeated colours are those of the cell
+            // positions themselves: they can differ from sampling each pixel only where rounding of the device ->
+            // pattern transform would put a sample on the other side of an edge. PARROCHA_NOPATPERIOD=1 turns
+            // it off.
+            static const bool no_period = getenv("PARROCHA_NOPATPERIOD") != nullptr;
+            const double spx = std::fabs(pi.m.a * pi.xstep), spy = std::fabs(pi.m.d * pi.ystep);
+            const double rpx = std::round(spx), rpy = std::round(spy);
+            int bx0 = cv_.w, bx1 = 0;
+            for (const Span &sp : m.spans) { bx0 = std::min(bx0, int(sp.x0)); bx1 = std::max(bx1, int(sp.x1)); }
+            const double area = double(std::max(0, bx1 - bx0)) * double(m.h);
+            if (!no_period && pi.m.b == 0 && pi.m.c == 0 && rpx >= 4 && rpy >= 4 && rpx <= 4096 && rpy <= 4096 &&
+                std::fabs(spx - rpx) <= 1e-9 * rpx && std::fabs(spy - rpy) <= 1e-9 * rpy && rpx * rpy * 8 <= area) {
+                const int px = int(rpx), py = int(rpy), X0 = bx0, Y0 = m.y0;
+                std::vector<float> tile(size_t(px) * size_t(py) * 4);
+                Pool::get().parallel_for(py, [&](int j) { shader(Y0 + j, X0, X0 + px, tile.data() + size_t(j) * size_t(px) * 4); });
+                auto rep = [&](int y, int x0, int x1, float *out) {
+                    const int j = ((y - Y0) % py + py) % py;
+                    const float *row = tile.data() + size_t(j) * size_t(px) * 4;
+                    int i = ((x0 - X0) % px + px) % px;
+                    for (int x = x0; x < x1; x++, out += 4) {
+                        std::memcpy(out, row + size_t(i) * 4, 4 * sizeof(float));
+                        if (++i == px) i = 0;
+                    }
+                };
+                cv_.paint_shader(m, rep, ga, g().clip.get());
+                if (tr_samp) fprintf(stderr, "pattern sampler: period %dx%d px, shade %.3fs, uniform %llu px, sampled %llu px\n", px, py, now() - tp0, (unsigned long long)uni_hits.load(), (unsigned long long)uni_miss.load());
+                return true;
+            }
             cv_.paint_shader(m, shader, ga, g().clip.get());
             if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "pattern sampler: shade %.3fs, uniform %llu px, sampled %llu px\n", now() - tp0, (unsigned long long)uni_hits.load(), (unsigned long long)uni_miss.load());
             return true;
