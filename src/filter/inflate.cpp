@@ -721,8 +721,12 @@ struct Dec16 {
             sym = e >> 4;
             if (sym < 256) {
                 out[op++] = u16(sym);
-                u16 e2 = L->fast[br.buf & MASK];
-                if ((e2 & 15) && (e2 >> 4) < 256) {
+                // Up to 3 more literals from the same refill (step() refilled to >= 48 bits; fast-table codes
+                // are at most LUT bits; op + 300 <= size leaves room).
+                static_assert(LUT * 4 <= 48);
+                for (int k = 0; k < 3; k++) {
+                    u16 e2 = L->fast[br.buf & MASK];
+                    if (!((e2 & 15) && (e2 >> 4) < 256)) break;
                     br.drop(e2 & 15);
                     out[op++] = u16(e2 >> 4);
                 }
