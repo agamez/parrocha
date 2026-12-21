@@ -52,7 +52,7 @@ struct Canvas {
     // Device RGB 0..1, row-major (premultiplied when `alpha` is used). Opaque canvases start as one deferred
     // white run per row: memory under a deferred run is not valid until materialised.
     std::vector<float, NoInit<float>> rgb;
-    std::vector<float> alpha;  // only for transparent canvases (pattern tiles); empty for pages
+    std::vector<float, NoInit<float>> alpha;  // only for transparent canvases (pattern tiles); empty for pages
 
     Canvas(int w_, int h_, bool transparent = false);
     ~Canvas();

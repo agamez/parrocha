@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -418,8 +419,24 @@ SpanMask intersect(const SpanMask &a, const SpanMask &b) {
 
 Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)) {
     if (transparent) {
-        rgb.assign(size_t(w_) * size_t(h_) * 3, 0.f);
-        alpha.assign(size_t(w_) * size_t(h_), 0.f);
+        const size_t n = size_t(w_) * size_t(h_);
+        static const bool no_pzero = getenv("PARROCHA_NOPZERO") != nullptr;
+        if (!no_pzero && n >= (size_t(1) << 18) && cpu_count() > 1) {
+            // Large textures and groups: zeroed in parallel, so their fresh pages fault in on many threads.
+            rgb.resize(n * 3);
+            alpha.resize(n);
+            float *p = rgb.data(), *q = alpha.data();
+            const int nc = int(std::min<size_t>(64, n * 3 / 16384));
+            Pool::get().parallel_for(nc, [&](int k) {
+                const size_t a = n * 3 * size_t(k) / size_t(nc), b = n * 3 * size_t(k + 1) / size_t(nc);
+                std::memset(p + a, 0, (b - a) * sizeof(float));
+                const size_t c = n * size_t(k) / size_t(nc), d = n * size_t(k + 1) / size_t(nc);
+                std::memset(q + c, 0, (d - c) * sizeof(float));
+            });
+        } else {
+            rgb.assign(n * 3, 0.f);
+            alpha.assign(n, 0.f);
+        }
     } else {
         rgb.resize(size_t(w_) * size_t(h_) * 3);  // uninitialised: every row is a deferred white run
         for (Deferred &d : def_) {
