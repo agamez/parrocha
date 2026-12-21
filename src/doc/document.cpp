@@ -2,8 +2,12 @@
 #include "../filter/ccitt.hpp"
 #include "../filter/dct.hpp"
 
+#include <bit>
 #include <cstring>
 #include <ctime>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <atomic>
@@ -1213,6 +1217,15 @@ Result<bool> Document::build_tree_index() {
                                          (b[k + 1] == 'T' && b[k + 2] == 'y' && b[k + 3] == 'p' && b[k + 4] == 'e')));
                 };
                 size_t k = 0;
+#if defined(__AVX2__)
+                // 32 bytes at a time: only '/' and '#' can start a hit.
+                const __m256i vs = _mm256_set1_epi8('/'), vh = _mm256_set1_epi8('#');
+                for (; k + 32 <= len && !hit; k += 32) {
+                    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + k));
+                    u32 m = u32(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v, vs), _mm256_cmpeq_epi8(v, vh))));
+                    for (; m && !hit; m &= m - 1) hit = at_k(k + size_t(std::countr_zero(m)));
+                }
+#endif
                 for (; k < len && !hit; k++) hit = at_k(k);
                 if (!hit) continue;
             }
