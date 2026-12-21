@@ -4335,11 +4335,13 @@ private:
             m->h = ry1 - ry0;
             m->row.resize(size_t(m->h) + 1);
             const float fb = qb >= 255 ? 1.f : float(qb) / 255.f;
-            for (int y = ry0; y < ry1; y++) {
-                m->row[size_t(y - ry0)] = u32(m->spans.size());
+            // Rows convert independently: big masks are converted in row bands on the pool, then concatenated.
+            auto conv_rows = [&](int ya, int yb, std::vector<Span> &out, u32 *rows) {
+            for (int y = ya; y < yb; y++) {
+                rows[y - ya] = u32(out.size());
                 const bool in = tc && y >= by0 && y < by1;
                 if (!in) {
-                    if (qb > 0) m->spans.push_back({0, cv_.w, fb});
+                    if (qb > 0) out.push_back({0, cv_.w, fb});
                     continue;
                 }
                 int run_q = qb, run_x = 0;
@@ -4357,12 +4359,38 @@ private:
                         q = round_nonneg(std::clamp(v, 0.f, 1.f) * 255);
                     }
                     if (q != run_q) {
-                        if (run_q > 0 && x > run_x) m->spans.push_back({run_x, x, run_q >= 255 ? 1.f : float(run_q) / 255.f});
+                        if (run_q > 0 && x > run_x) out.push_back({run_x, x, run_q >= 255 ? 1.f : float(run_q) / 255.f});
                         run_q = q;
                         run_x = x;
                     }
                 }
-                if (run_q > 0 && cv_.w > run_x) m->spans.push_back({run_x, cv_.w, run_q >= 255 ? 1.f : float(run_q) / 255.f});
+                if (run_q > 0 && cv_.w > run_x) out.push_back({run_x, cv_.w, run_q >= 255 ? 1.f : float(run_q) / 255.f});
+            }
+            };
+            static const bool serial_conv = getenv("PARROCHA_SMASKSERIAL") != nullptr;
+            const unsigned hw = cpu_count();
+            if (!serial_conv && hw > 1 && u64(bw) * u64(bh) >= 65536 && m->h >= 32) {
+                const int nb = std::min(m->h / 8, int(std::min(hw, 32u)) * 2);
+                auto bs = std::vector<std::vector<Span>>(size_t(nb));
+                std::atomic<int> next{0};
+                Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
+                    for (int k; (k = next.fetch_add(1)) < nb;) {
+                        const int ya = ry0 + int(i64(m->h) * k / nb), yb = ry0 + int(i64(m->h) * (k + 1) / nb);
+                        conv_rows(ya, yb, bs[size_t(k)], m->row.data() + (ya - ry0));
+                    }
+                });
+                size_t tot = 0;
+                for (auto &b : bs) tot += b.size();
+                m->spans.resize(tot);
+                size_t at = 0;
+                for (int k = 0; k < nb; k++) {
+                    const int ya = int(i64(m->h) * k / nb), yb = int(i64(m->h) * (k + 1) / nb);
+                    for (int r = ya; r < yb; r++) m->row[size_t(r)] += u32(at);
+                    std::memcpy(m->spans.data() + at, bs[size_t(k)].data(), bs[size_t(k)].size() * sizeof(Span));
+                    at += bs[size_t(k)].size();
+                }
+            } else {
+                conv_rows(ry0, ry1, m->spans, m->row.data());
             }
             m->row[size_t(m->h)] = u32(m->spans.size());
             if (smask_cache_.size() < 4096) smask_cache_.emplace(ck, m);
