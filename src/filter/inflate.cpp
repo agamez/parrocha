@@ -1043,7 +1043,11 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
     {
         std::atomic<size_t> nx{1};
         std::vector<std::thread> ts;
-        for (unsigned t = 0; t < nthreads; t++)
+        // Nothing downstream has data yet while the zones are probed, so the probe may use every core, not just
+        // the decode threads (a streamed content stream decodes on a few threads to leave room for its lexers).
+        static const unsigned probe_env = getenv("PARROCHA_PROBE_THREADS") ? unsigned(std::max(1, atoi(getenv("PARROCHA_PROBE_THREADS")))) : 0;
+        const unsigned nprobe = probe_env ? probe_env : std::max(nthreads, cpu_count());
+        for (unsigned t = 0; t < std::min<size_t>(nprobe, NZ); t++)
             ts.emplace_back([&] {
                 for (size_t z; (z = nx.fetch_add(1)) < NZ;) {
                     u64 b = u64(z) * ZONE * 8, lim = std::min<u64>(u64(in.n) * 8, b + (u64(ZONE) * 8));
