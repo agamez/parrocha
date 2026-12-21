@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <thread>
 #include <mutex>
@@ -449,12 +450,41 @@ bool read_dynamic(Bits &br, Huff &lit, Huff &dist, bool strict) {
     u8 cl[19] = {};
     for (int i = 0; i < hclen; i++) cl[ord[i]] = u8(br.get(3));
     if (strict && !complete_code(cl, 19, false)) return false;
+    // Strict (boundary probing, at every candidate bit): the code-length code is complete and at most 7 bits
+    // long, so a 128-entry table gives what decode() would, without building the full table each time.
+    u16 cl7[128];
+    if (strict) {
+        u16 cnt[8] = {}, offs[8] = {};
+        for (int i = 0; i < 19; i++) cnt[cl[i]]++;
+        cnt[0] = 0;
+        for (int len = 1; len < 7; len++) offs[len + 1] = u16(offs[len] + cnt[len]);
+        u16 sym[19];
+        for (int i = 0; i < 19; i++)
+            if (cl[i]) sym[offs[cl[i]]++] = u16(i);
+        int code = 0, k = 0;
+        for (int len = 1; len < 8; len++) {
+            for (int c = 0; c < cnt[len]; c++, k++, code++) {
+                int rev = 0;
+                for (int b = 0; b < len; b++) rev |= ((code >> b) & 1) << (len - 1 - b);
+                for (int f = rev; f < 128; f += 1 << len) cl7[f] = u16((sym[k] << 4) | len);
+            }
+            code <<= 1;
+        }
+    }
     Huff clh;
-    if (!clh.build(cl, 19)) return false;
+    if (!strict && !clh.build(cl, 19)) return false;
     u8 lens[320] = {};
     int n = 0;
     while (n < hlit + hdist) {
-        int sym = decode(br, clh);
+        int sym;
+        if (strict) {
+            if (br.cnt < 16) br.refill();
+            const u16 e = cl7[br.peek(7)];
+            br.drop(e & 15);
+            sym = e >> 4;
+        } else {
+            sym = decode(br, clh);
+        }
         if (sym < 0 || br.over()) return false;
         if (sym < 16) lens[n++] = u8(sym);
         else {
@@ -589,6 +619,21 @@ int run_blocks(Bits &br, const u8 *base, u64 stop, T *out, size_t &op, R &&room,
         }
         if (final) return 1;
     }
+}
+
+// The first checks of probe_block (block type, HLIT/HDIST ranges, a complete code-length code), without its
+// tables: false only where probe_block is false. Boundary probing tries every bit, and almost all fail here.
+[[gnu::always_inline]] inline bool probe_quick(Bytes in, u64 bit) {
+    if (bit + 3 > in.n * 8) return false;
+    auto bitv = [&](u64 b) { return (in.p[b >> 3] >> (b & 7)) & 1; };
+    if (bitv(bit) != 0 || bitv(bit + 1) != 0 || bitv(bit + 2) != 1) return false;
+    Bits br = bits_at(in, bit + 3);
+    const int hlit = int(br.get(5)) + 257, hdist = int(br.get(5)) + 1, hclen = int(br.get(4)) + 4;
+    if (hlit > 286 || hdist > 30) return false;
+    static const u8 ord[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    u8 cl[19] = {};
+    for (int i = 0; i < hclen; i++) cl[ord[i]] = u8(br.get(3));
+    return complete_code(cl, 19, false);
 }
 
 // Is there a (non-final) dynamic block starting exactly at `bit`? Parses its header strictly, decodes the
@@ -1052,8 +1097,26 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
                 for (size_t z; (z = nx.fetch_add(1)) < NZ;) {
                     u64 b = u64(z) * ZONE * 8, lim = std::min<u64>(u64(in.n) * 8, b + (u64(ZONE) * 8));
                     found[z] = 0;
-                    for (; b < lim; b++)
-                        if (probe_block(in, b)) { sb[z] = b; found[z] = 1; break; }
+                    // 62 positions per step: a dynamic non-final block starts with bits 0, 0, 1 (LSB first).
+                    while (b < lim && found[z] == 0) {
+                        const size_t by = size_t(b >> 3);
+                        if (by + 9 > in.n) {  // near the end: one bit at a time
+                            if (probe_quick(in, b) && probe_block(in, b)) { sb[z] = b; found[z] = 1; }
+                            b++;
+                            continue;
+                        }
+                        u64 lo8, hi8 = in.p[by + 8];
+                        std::memcpy(&lo8, in.p + by, 8);
+                        const int sh = int(b & 7);
+                        const u64 w = sh ? (lo8 >> sh) | (hi8 << (64 - sh)) : lo8;
+                        u64 m = ~w & ~(w >> 1) & (w >> 2) & ((u64(1) << 62) - 1);
+                        if (lim - b < 62) m &= (u64(1) << (lim - b)) - 1;
+                        for (; m; m &= m - 1) {
+                            const u64 c = b + u64(std::countr_zero(m));
+                            if (probe_quick(in, c) && probe_block(in, c)) { sb[z] = c; found[z] = 1; break; }
+                        }
+                        b += 62;
+                    }
                     if (release_input) {  // the probe decoded ahead to verify: give those pages back now
                         u64 lo = u64(z) * ZONE, hi = std::min<u64>(in.n, lo + 2 * u64(ZONE));
                         const uintptr_t pg = page_size();
