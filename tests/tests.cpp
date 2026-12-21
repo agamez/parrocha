@@ -81,20 +81,34 @@ static void inflate_tests() {
     CHECK(!j.complete || j.out.size() < (1 << 20));
 }
 
-// TokenPipe must give exactly the sequential token stream, whatever crosses its chunk cuts.
+// TokenPipe must give exactly the sequential token stream, whatever crosses its chunk cuts. Numbers compare by
+// value (the interpreter's view): the pipe may hand a run of them with the keyword after them as one OpNums token.
+static std::pair<int, std::string> tok_key(const Token &t) {
+    if (t.t == Tok::Int || t.t == Tok::Real) {
+        char v[64];
+        snprintf(v, sizeof v, "%.17g", t.t == Tok::Int ? double(t.i) : t.r);
+        return {-1, v};
+    }
+    return {int(t.t), std::string(t.text.sv())};
+}
 static void token_pipe() {
     std::mt19937 rng(12345);
     const char *pieces[] = {"1 0 0 1 10.5 -3 cm\n", "/F1 12 Tf\n", "(a long\nstring (with) parens\n and more) Tj\n",
                             "% a comment\n", "<48656c6c6f> Tj\n", "[(x) -20 (y)] TJ\n", "0.25 g 1 2 3 4 re f\n",
-                            "<< /K 1 >> BDC EMC\n", "q Q ", "12345678901234567890 ", "\n\n\n"};
+                            "<< /K 1 >> BDC EMC\n", "q Q ", "12345678901234567890 ", "\n\n\n", "1 2 [3 4 Tj 5] 6 m\n",
+                            "-.5 7 [8 ] 9 l ", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 c\n", "3.0 -0 +4 TL\n"};
+    std::string many;  // a run of numbers too long to fuse
+    for (int i = 0; i < 300; i++) many += std::to_string(i) + (i % 7 ? " " : ".5\n");
+    many += "re\n";
     for (int round = 0; round < 40; round++) {
         std::string c;
+        if (round % 4 == 3) c += many;
         int n = 50 + int(rng() % 400);
         for (int i = 0; i < n; i++) c += pieces[rng() % (sizeof(pieces) / sizeof(*pieces))];
         Bytes b{reinterpret_cast<const u8 *>(c.data()), c.size()};
         std::vector<std::pair<int, std::string>> seq, got;
         Lexer lx(b);
-        for (Token t; (t = lx.next()).t != Tok::End;) seq.push_back({int(t.t), std::string(t.text.sv())});
+        for (Token t; (t = lx.next()).t != Tok::End;) seq.push_back(tok_key(t));
         size_t chunk = 16 + rng() % 200;
         unsigned th = 1 + rng() % 4;
         // Half the rounds reveal the bytes gradually (as the streaming inflater does).
@@ -115,7 +129,19 @@ static void token_pipe() {
         };
         {
             TokenPipe tp(b, av, th, chunk);
-            for (Token t; (t = tp.next()).t != Tok::End;) got.push_back({int(t.t), std::string(t.text.sv())});
+            for (Token t; (t = tp.next()).t != Tok::End;) {
+                if (t.t == Tok::OpNums) {
+                    const double *v = tp.nums(t);
+                    for (u32 k = 0; k < TokenPipe::nums_count(t); k++) {
+                        Token n;
+                        n.t = Tok::Real;
+                        n.r = v[k];
+                        got.push_back(tok_key(n));
+                    }
+                    t.t = Tok::Keyword;
+                }
+                got.push_back(tok_key(t));
+            }
         }
         if (feeder.joinable()) feeder.join();
         CHECK(got == seq);

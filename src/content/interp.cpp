@@ -1762,6 +1762,17 @@ private:
     std::vector<GState> gs_;
     Path path_;
     Mat tm_, tlm_;
+    // A deferred string's advance of tm_, not yet applied (tm_settle): the same per-glyph steps, later or never.
+    bool tm_pend_ = false;
+    struct { const FontEntry *fe = nullptr; double tfs = 0, tc = 0, tw = 0, th = 0; std::string str; } tmp_;
+    void tm_settle() {
+        if (!tm_pend_) return;
+        tm_pend_ = false;
+        for (unsigned char ch : tmp_.str) {
+            double tx = (tmp_.fe->widths[ch] * tmp_.tfs + tmp_.tc + (ch == 32 ? tmp_.tw : 0)) * tmp_.th;
+            tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+        }
+    }
     std::unique_ptr<NestedClips> nested_;
     bool nested_abort_ = false;
     // Recording mode (pattern sampler): fills and strokes are stored in pattern space instead of painted.
@@ -4398,6 +4409,7 @@ private:
     // Shows one string: glyph outlines go into one path, filled once (opaque same-colour glyphs paint the same
     // pixels as glyph-by-glyph painting, up to anti-aliasing at overlaps).
     void show_text(const std::string &str) {
+        tm_settle();
         if (oc_hidden_) return;
         GState &G = g();
         FontEntry *fe = G.font;
@@ -4440,9 +4452,15 @@ private:
                                 fe->dust_have[ch] = true;
                             }
                         }
-                        double tx = (fe->widths[ch] * G.tfs + G.tc + (ch == 32 ? G.tw : 0)) * G.th;
-                        tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
                     }
+                    // The text matrix advances glyph by glyph only if something reads it (BT, Td, Tm... overwrite it).
+                    tm_pend_ = true;
+                    tmp_.fe = fe;
+                    tmp_.tfs = G.tfs;
+                    tmp_.tc = G.tc;
+                    tmp_.tw = G.tw;
+                    tmp_.th = G.th;
+                    tmp_.str = str;
                     defer_gstr(GStrRec{D0, M0.a, M0.b, o0.x, o0.y, em, r, G.tfs, G.tc, G.tw, G.th, fe, 0, 0}, str, G.fill, G.fa, G.clip);
                     path_ = std::move(saved);
                     return;
@@ -4800,6 +4818,7 @@ private:
     const bool trace_glyphs_ = getenv("PARROCHA_TRAZA") != nullptr;
     SpanMask small_m_;
     std::unordered_map<std::string, FontEntry *> font_cache_;
+    struct { decltype(Obj{}.u) u{}; decltype(Obj{}.a) a{}; Kind kind{}; std::string name; FontEntry *font = nullptr; } tf_memo_;
     const bool op_prof_ = getenv("PARROCHA_OPPROF") != nullptr;
     std::string prof_prev_;
     u64 prof_t_ = 0;
@@ -5613,18 +5632,22 @@ private:
 
     // Operators that never touch the canvas themselves, or only through the deferred paths.
     static bool painter_safe(u32 opc) {
-        static const u32 ok[] = {
-            opcode("m"), opcode("l"), opcode("c"), opcode("v"), opcode("y"), opcode("h"), opcode("re"),
-            opcode("f"), opcode("F"), opcode("f*"), opcode("S"), opcode("s"), opcode("B"), opcode("B*"), opcode("b"),
-            opcode("b*"), opcode("n"), opcode("W"), opcode("W*"), opcode("q"), opcode("Q"), opcode("cm"),
-            opcode("g"), opcode("G"), opcode("rg"), opcode("RG"), opcode("k"), opcode("K"), opcode("w"), opcode("J"),
-            opcode("j"), opcode("M"), opcode("d"), opcode("i"), opcode("ri"), opcode("BT"), opcode("ET"),
-            opcode("Tf"), opcode("Td"), opcode("TD"), opcode("Tm"), opcode("T*"), opcode("Tc"), opcode("Tw"),
-            opcode("Tz"), opcode("TL"), opcode("Ts"), opcode("Tr"), opcode("Tj"), opcode("TJ"), opcode("'"),
-            opcode("\""), opcode("BMC"), opcode("BDC"), opcode("EMC"), opcode("MP"), opcode("DP"), opcode("cs"),
-            opcode("CS"), opcode("sc"), opcode("SC"), opcode("scn"), opcode("SCN")};
-        for (u32 o : ok) if (o == opc) return true;
-        return false;
+        switch (opc) {
+        case opcode("m"): case opcode("l"): case opcode("c"): case opcode("v"): case opcode("y"): case opcode("h"):
+        case opcode("re"): case opcode("f"): case opcode("F"): case opcode("f*"): case opcode("S"): case opcode("s"):
+        case opcode("B"): case opcode("B*"): case opcode("b"): case opcode("b*"): case opcode("n"): case opcode("W"):
+        case opcode("W*"): case opcode("q"): case opcode("Q"): case opcode("cm"): case opcode("g"): case opcode("G"):
+        case opcode("rg"): case opcode("RG"): case opcode("k"): case opcode("K"): case opcode("w"): case opcode("J"):
+        case opcode("j"): case opcode("M"): case opcode("d"): case opcode("i"): case opcode("ri"): case opcode("BT"):
+        case opcode("ET"): case opcode("Tf"): case opcode("Td"): case opcode("TD"): case opcode("Tm"):
+        case opcode("T*"): case opcode("Tc"): case opcode("Tw"): case opcode("Tz"): case opcode("TL"):
+        case opcode("Ts"): case opcode("Tr"): case opcode("Tj"): case opcode("TJ"): case opcode("'"):
+        case opcode("\""): case opcode("BMC"): case opcode("BDC"): case opcode("EMC"): case opcode("MP"):
+        case opcode("DP"): case opcode("cs"): case opcode("CS"): case opcode("sc"): case opcode("SC"):
+        case opcode("scn"): case opcode("SCN"):
+            return true;
+        default: return false;
+        }
     }
     Result<bool> run(Bytes content, const Obj &res, u32 depth) {
         Lexer lx(content);
@@ -5695,6 +5718,22 @@ private:
                 continue;
             }
             case Tok::ArrayClose: in_arr = false; continue;
+            case Tok::OpNums: {  // the pipe's run of numbers and the keyword after them: as if read one by one
+                const double *v = pipe->nums(t);
+                const int k = int(TokenPipe::nums_count(t));
+                if (in_arr) {
+                    for (int j = 0; j < k; j++) {
+                        arr.push_back(v[j]);
+                        tj.push_back({false, v[j], {}});
+                    }
+                } else {
+                    const int m = std::min(k, MAXOP - nn);
+                    std::memcpy(num + nn, v, size_t(m) * sizeof(double));
+                    nn += m;
+                }
+                t.t = Tok::Keyword;
+                break;
+            }
             case Tok::Keyword: break;
             default: continue;  // strings, dicts: operands of ops we do not draw yet
             }
@@ -5816,18 +5855,25 @@ private:
             } else if (opc == opcode("Do")) {
                 flush_text();
                 if (nnames > 0) TRYV(do_xobject(res, names[nnames - 1].text, depth));
-            } else if (opc == opcode("BT")) { tm_ = tlm_ = Mat{}; }
+            } else if (opc == opcode("BT")) { tm_ = tlm_ = Mat{}; tm_pend_ = false; }
             else if (opc == opcode("ET")) {}
             else if (opc == opcode("Tf")) {
                 if (nnames > 0 && nn >= 1) {
                     g().tfs = arg(0, 1);
-                    std::string key = cs_key(res, names[nnames - 1].text.sv());
-                    if (auto it = font_cache_.find(key); it != font_cache_.end()) g().font = it->second;
-                    else {
-                        TRY(fd, resource(res, "Font", names[nnames - 1].text));
-                        if (fd.is(Kind::Dict)) { TRY(fe, load_font(fd)); g().font = fe; }
-                        else g().font = nullptr;
-                        font_cache_.emplace(std::move(key), g().font);
+                    // Labels re-select the same font over and over: the last answer, for the same resources and name.
+                    const auto nm = names[nnames - 1].text.sv();
+                    if (tf_memo_.font && tf_memo_.u == res.u && tf_memo_.a == res.a && tf_memo_.kind == res.kind && tf_memo_.name == nm) {
+                        g().font = tf_memo_.font;
+                    } else {
+                        std::string key = cs_key(res, nm);
+                        if (auto it = font_cache_.find(key); it != font_cache_.end()) g().font = it->second;
+                        else {
+                            TRY(fd, resource(res, "Font", names[nnames - 1].text));
+                            if (fd.is(Kind::Dict)) { TRY(fe, load_font(fd)); g().font = fe; }
+                            else g().font = nullptr;
+                            font_cache_.emplace(std::move(key), g().font);
+                        }
+                        if (g().font && nm.size() <= 32) tf_memo_ = {res.u, res.a, res.kind, std::string(nm), g().font};
                     }
                 }
             } else if (opc == opcode("Td") || opc == opcode("TD")) {
@@ -5835,10 +5881,19 @@ private:
                     if (opc == opcode("TD")) g().tl = -arg(1, 2);
                     tlm_ = Mat{1, 0, 0, 1, arg(0, 2), arg(1, 2)}.then(tlm_);
                     tm_ = tlm_;
+                    tm_pend_ = false;
                 }
             } else if (opc == opcode("Tm")) {
-                if (need(6)) { tlm_ = Mat{arg(0, 6), arg(1, 6), arg(2, 6), arg(3, 6), arg(4, 6), arg(5, 6)}; tm_ = tlm_; }
-            } else if (opc == opcode("T*")) { tlm_ = Mat{1, 0, 0, 1, 0, -g().tl}.then(tlm_); tm_ = tlm_; }
+                if (need(6)) {
+                    tlm_ = Mat{arg(0, 6), arg(1, 6), arg(2, 6), arg(3, 6), arg(4, 6), arg(5, 6)};
+                    tm_ = tlm_;
+                    tm_pend_ = false;
+                }
+            } else if (opc == opcode("T*")) {
+                tlm_ = Mat{1, 0, 0, 1, 0, -g().tl}.then(tlm_);
+                tm_ = tlm_;
+                tm_pend_ = false;
+            }
             else if (opc == opcode("Tc")) { if (need(1)) g().tc = arg(0, 1); }
             else if (opc == opcode("Tw")) { if (need(1)) g().tw = arg(0, 1); }
             else if (opc == opcode("Tz")) { if (need(1)) g().th = arg(0, 1) / 100; }
@@ -5850,11 +5905,12 @@ private:
                 if (opc == opcode("\"") && nn >= 2) { g().tw = arg(0, 2); g().tc = arg(1, 2); }
                 tlm_ = Mat{1, 0, 0, 1, 0, -g().tl}.then(tlm_);
                 tm_ = tlm_;
+                tm_pend_ = false;
                 show_text(str);
             } else if (opc == opcode("TJ")) {
                 for (const auto &it : tj) {
                     if (it.is_str) show_text(it.s);
-                    else tm_ = Mat{1, 0, 0, 1, -it.n / 1000 * g().tfs * g().th, 0}.then(tm_);
+                    else tm_settle(), tm_ = Mat{1, 0, 0, 1, -it.n / 1000 * g().tfs * g().th, 0}.then(tm_);
                 }
             } else if (opc == opcode("BDC") || opc == opcode("BMC")) {
                 bool hide = opc == opcode("BDC") && nnames >= 2 && names[0].text.sv() == "OC" && oc_off(res, names[1].text);

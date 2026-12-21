@@ -42,12 +42,33 @@ public:
     TokenPipe &operator=(const TokenPipe &) = delete;
 
     // Next token of the sequential stream (End at the end).
+    // The fast path (the current chunk is ready and has tokens left: no lock) is small enough to inline.
     Token next() {
-        // Fast path: the current chunk is ready and has tokens left (no lock).
-        if (cs_ && !seq_ && idx_ < cs_->toks.size()) {
+        if (cs_ && !seq_ && idx_ < cs_->toks.size()) [[likely]] {
             pos_ = cs_->ends[idx_];
             return cs_->toks[idx_++];
         }
+        return next_slow();
+    }
+    // Where lexing continues after the last token returned.
+    u64 pos() const { return pos_; }
+    // The numbers of the OpNums token just returned (valid until the next call to next()).
+    const double *nums(const Token &t) const { return cs_->nums.data() + (u64(t.i) >> 8); }
+    static u32 nums_count(const Token &t) { return u32(t.i & 0xFF); }
+    // Stops the workers; the caller lexes the rest itself from pos().
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto &t : ths_)
+            if (t.joinable()) t.join();
+        ths_.clear();
+    }
+
+private:
+    [[gnu::noinline]] Token next_slow() {
         for (;;) {
             Slot *s = cs_ ? cs_ : (cs_ = ready_slot(cur_));
             if (!s) return Token{};
@@ -78,21 +99,6 @@ public:
             if (!ok || (n->starts.empty() && n->last)) start_seq(x);
         }
     }
-    // Where lexing continues after the last token returned.
-    u64 pos() const { return pos_; }
-    // Stops the workers; the caller lexes the rest itself from pos().
-    void stop() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        for (auto &t : ths_)
-            if (t.joinable()) t.join();
-        ths_.clear();
-    }
-
-private:
     struct Slot {
         u64 k = ~u64(0);  // chunk held (~0: free)
         bool ready = false, last = false;
@@ -100,6 +106,7 @@ private:
         u64 x = 0;        // start of the first token not kept
         std::vector<Token> toks;
         std::vector<u64> starts, ends;
+        std::vector<double> nums;  // operands of OpNums tokens
     };
     Bytes buf_;
     Avail avail_;
@@ -214,6 +221,7 @@ private:
             sl.toks.clear();
             sl.starts.clear();
             sl.ends.clear();
+            sl.nums.clear();
             sl.last = last;
             sl.n_end = s1;
             // Lex only this chunk plus slack: a worker must not run on to the end of the buffer (a stream of nothing
@@ -223,6 +231,9 @@ private:
             const bool cplt = complete && e == n;
             Lexer lx(Bytes{buf_.p, size_t(e)}, size_t(s0));
             u64 x = s1;
+            // A run of numbers is held back (as tokens, from index run0) until the next token: a keyword takes them
+            // into one OpNums token; anything else, or the end of the chunk, lets them through as they were.
+            size_t run0 = 0, nrun = 0;
             for (;;) {
                 lx.skip_ws();
                 const u64 st = lx.pos();
@@ -231,6 +242,27 @@ private:
                 Token t = lx.next();
                 if (t.t == Tok::End) { x = st; break; }
                 if (!cplt && lx.pos() >= e) { x = st; break; }  // may be cut short: the consumer re-lexes it
+                if (t.t == Tok::Int || t.t == Tok::Real) {
+                    if (nrun == 0) run0 = sl.toks.size();
+                    nrun++;
+                } else if (t.t == Tok::Keyword && nrun > 0 && nrun <= 0xFF) {
+                    const u64 first = sl.nums.size();
+                    for (size_t k = run0; k < run0 + nrun; k++) {
+                        const Token &n = sl.toks[k];
+                        sl.nums.push_back(n.t == Tok::Int ? double(n.i) : n.r);
+                    }
+                    const u64 st0 = sl.starts[run0];
+                    sl.toks.resize(run0);
+                    sl.starts.resize(run0);
+                    sl.ends.resize(run0);
+                    t.t = Tok::OpNums;
+                    t.i = i64(u64(nrun) | first << 8);
+                    sl.toks.push_back(t);
+                    sl.starts.push_back(st0);
+                    sl.ends.push_back(lx.pos());
+                    nrun = 0;
+                    continue;
+                } else nrun = 0;
                 sl.toks.push_back(t);
                 sl.starts.push_back(st);
                 sl.ends.push_back(lx.pos());

@@ -74,7 +74,8 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
   split at block boundaries, release of consumed pages), CCITT G3/G4, baseline JPEG, LZW, ASCII85/hex, run-length,
   PNG/TIFF predictors. Not yet: JBIG2, JPEG 2000, progressive JPEG.
-- **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order) feeds the interpreter, which
+- **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
+  operator as one token, already converted) feeds the interpreter, which
   records paths, text, images and shadings into display-list batches painted by a separate thread while parsing
   continues. Between the two, job threads prepare each batch (flattening fills, the coverage of sub-pixel shapes,
   the dust boxes of strings of sub-pixel glyphs) so the painter only composites, in order

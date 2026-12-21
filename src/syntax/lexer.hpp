@@ -6,7 +6,10 @@ namespace parrocha {
 
 enum class Tok : u8 {
     End, Int, Real, Name, String, HexString, ArrayOpen, ArrayClose, DictOpen, DictClose,
-    BraceOpen, BraceClose, Keyword, Bad
+    BraceOpen, BraceClose, Keyword, Bad,
+    // Only from TokenPipe: a keyword with the run of numbers just before it (i = count | first << 8, into the
+    // pipe's number array; text = the keyword). Same as those Int/Real tokens followed by the keyword.
+    OpNums
 };
 
 struct Token {
