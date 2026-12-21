@@ -506,8 +506,14 @@ void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], f
     static const bool nopaint = getenv("PARROCHA_NOPAINT") != nullptr;  // profiling aid
     if (nopaint) return;
     Deferred &d = def_[size_t(y)];
-    for (const Span &s : spans) {
+    static const bool nomerge = getenv("PARROCHA_NOSOLIDMERGE") != nullptr;
+    for (size_t k = 0; k < spans.size(); k++) {
+        Span s = spans[k];
         float c = s.a * ga;
+        // Touching solid spans paint the colour itself either way: one run, so that a fill's 1-px edge spans do
+        // not write (and fault in) the first and last pixel of every row (a full-page background at 4000 px: 5 ms).
+        if (c >= SOLID && !nomerge)
+            while (k + 1 < spans.size() && spans[k + 1].x0 == s.x1 && spans[k + 1].a * ga >= SOLID) s.x1 = spans[++k].x1;
         if (c >= SOLID && s.x1 - s.x0 >= 2) {
             // Opaque run: becomes the row's deferred run; what the old one covered outside it gets written.
             if (d.x1 > d.x0) {
