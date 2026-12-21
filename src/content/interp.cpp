@@ -4616,8 +4616,6 @@ private:
         bool ink = fe->outline() && G.tr != 3 && G.tr != 7;
         const double *fm = fe->fm();
         Mat trm0{G.tfs * G.th, 0, 0, G.tfs, 0, G.rise};
-        Path saved;
-        std::swap(saved, path_);
         double W = cv_.w, H = cv_.h;
         const bool dust_ok = !no_dust_ && (G.tr == 0 || G.tr == 4) && !G.fill_pattern && !nested_;
         // Fast path for strings of dust glyphs. Within one string the glyphs differ only by a translation X along
@@ -4659,9 +4657,10 @@ private:
                     tmp_.th = G.th;
                     tmp_.str = str;
                     defer_gstr(GStrRec{D0, M0.a, M0.b, o0.x, o0.y, em, r, G.tfs, G.tc, G.tw, G.th, fe, 0, 0}, str, G.fill, G.fa, G.clip);
-                    path_ = std::move(saved);
-                    return;
+                    return;  // the current path was not touched
                 }
+                Path saved;
+                std::swap(saved, path_);
                 double X = 0;
                 for (unsigned char ch : str) {
                     const double ox = o0.x + X * M0.a, oy = o0.y + X * M0.b;
@@ -4688,6 +4687,8 @@ private:
                 return;
             }
         }
+        Path saved;  // glyph outlines are built in path_; the current path is kept aside
+        std::swap(saved, path_);
         for (unsigned char ch : str) {
             Mat trm = trm0.then(tm_);
             if (ink) {
