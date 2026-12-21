@@ -190,8 +190,8 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         for (size_t i = 0; i < sp.size(); i++) {
             const Pt &A = sp[i], &B = sp[(i + 1) % sp.size()];
             sa += A.x * B.y - B.x * A.y;
-            double dy = std::fmin(std::fabs(B.y - A.y), double(y1 - y0));
-            double dx = std::fmin(std::fabs(B.x - A.x), double(W));
+            double dy = fmin_i(std::fabs(B.y - A.y), double(y1 - y0));
+            double dx = fmin_i(std::fabs(B.x - A.x), double(W));
             if (std::isfinite(dx) && std::isfinite(dy)) est += 2 * (dx + dy) + 2;
         }
         if (std::isfinite(sa)) abs_area += std::fabs(sa) / 2;

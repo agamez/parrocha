@@ -103,8 +103,8 @@ void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bo
         case Verb::Cubic: {
             Pt a = last, b = m.apply(p.pts[k]), c = m.apply(p.pts[k + 1]), d = m.apply(p.pts[k + 2]);
             k += 3;
-            double ddx = std::fmax(std::fabs(a.x - 2 * b.x + c.x), std::fabs(b.x - 2 * c.x + d.x));
-            double ddy = std::fmax(std::fabs(a.y - 2 * b.y + c.y), std::fabs(b.y - 2 * c.y + d.y));
+            double ddx = fmax_i(std::fabs(a.x - 2 * b.x + c.x), std::fabs(b.x - 2 * c.x + d.x));
+            double ddy = fmax_i(std::fabs(a.y - 2 * b.y + c.y), std::fabs(b.y - 2 * c.y + d.y));
             double dd = std::hypot(ddx, ddy);
             int n = int(std::ceil(std::sqrt(0.75 * dd / tol)));
             n = std::clamp(n, 1, 512);
@@ -325,9 +325,9 @@ inline u32 opcode_rt(std::string_view s) {
 
 void cmyk_rgb(const double *c, float out[3]) {
     double k = c[3];
-    out[0] = float((1 - std::fmin(1, c[0] + k)));
-    out[1] = float((1 - std::fmin(1, c[1] + k)));
-    out[2] = float((1 - std::fmin(1, c[2] + k)));
+    out[0] = float((1 - fmin_i(1.0, c[0] + k)));
+    out[1] = float((1 - fmin_i(1.0, c[1] + k)));
+    out[2] = float((1 - fmin_i(1.0, c[2] + k)));
 }
 
 void to_rgb(const double *v, int n, float out[3]) {
@@ -1960,8 +1960,8 @@ private:
                              Pt{double(bx1), double(by1)}}) {
                     Pt q = inv.apply(c);
                     double kx = std::floor((q.x - pi.bbox[0]) / pi.xstep), ky = std::floor((q.y - pi.bbox[1]) / pi.ystep);
-                    kx0 = std::fmin(kx0, kx); kx1 = std::fmax(kx1, kx);
-                    ky0 = std::fmin(ky0, ky); ky1 = std::fmax(ky1, ky);
+                    kx0 = fmin_i(kx0, kx); kx1 = fmax_i(kx1, kx);
+                    ky0 = fmin_i(ky0, ky); ky1 = fmax_i(ky1, ky);
                 }
                 // A cell's BBox may overhang its step: widen by one cell on each side.
                 kx0 -= 1; ky0 -= 1;
@@ -2414,9 +2414,9 @@ private:
         std::vector<u8> valid(size_t(W) * size_t(H));
         u64 tris = 0;
         auto tri_band = [&](const V &a, const V &b, const V &c, int ylo, int yhi) {
-            float y0 = std::fmin(a.y, std::fmin(b.y, c.y)), y1 = std::fmax(a.y, std::fmax(b.y, c.y));
+            float y0 = fmin_i(a.y, fmin_i(b.y, c.y)), y1 = fmax_i(a.y, fmax_i(b.y, c.y));
             if (!(y1 >= float(ylo) && y0 <= float(yhi) + 1.f)) return;
-            float x0 = std::fmin(a.x, std::fmin(b.x, c.x)), x1 = std::fmax(a.x, std::fmax(b.x, c.x));
+            float x0 = fmin_i(a.x, fmin_i(b.x, c.x)), x1 = fmax_i(a.x, fmax_i(b.x, c.x));
             int ix0 = std::max(0, int(std::ceil(x0 - 0.5f))), ix1 = std::min(W - 1, int(std::floor(x1 - 0.5f)));
             int iy0 = std::max(ylo, int(std::ceil(y0 - 0.5f))), iy1 = std::min(yhi, int(std::floor(y1 - 0.5f)));
             if (ix0 > ix1 || iy0 > iy1) return;
@@ -2485,8 +2485,8 @@ private:
                     for (i64 k = 0; k < nck; k++) {
                         float lo = INFINITY, hi = -INFINITY;
                         for (i64 i = k * CW; i <= std::min(vpr - 1, (k + 1) * CW); i++) {
-                            lo = std::fmin(lo, std::fmin(pv[i].y, rw[i].y));
-                            hi = std::fmax(hi, std::fmax(pv[i].y, rw[i].y));
+                            lo = fmin_i(lo, fmin_i(pv[i].y, rw[i].y));
+                            hi = fmax_i(hi, fmax_i(pv[i].y, rw[i].y));
                         }
                         clo[r * size_t(nck) + size_t(k)] = lo;
                         chi[r * size_t(nck) + size_t(k)] = hi;
@@ -2582,7 +2582,7 @@ private:
                 double mnx = 1e300, mny = 1e300, mxx = -1e300, mxy = -1e300;
                 for (auto &r : P) for (auto &q : r) {
                     Pt d = M.apply({q.x, q.y});
-                    mnx = std::fmin(mnx, d.x); mxx = std::fmax(mxx, d.x); mny = std::fmin(mny, d.y); mxy = std::fmax(mxy, d.y);
+                    mnx = fmin_i(mnx, d.x); mxx = fmax_i(mxx, d.x); mny = fmin_i(mny, d.y); mxy = fmax_i(mxy, d.y);
                 }
                 if (!(mxx >= 0 && mny <= H && mxy >= 0 && mnx <= W)) continue;
                 int n = std::clamp(int(std::ceil(std::fmax(mxx - mnx, mxy - mny) / 4)), 1, 64);
@@ -2731,8 +2731,8 @@ private:
                 if (disc < 0) return NAN;
                 double sq = std::sqrt(disc);
                 double s1 = (qb + sq) / qa, s2 = (qb - sq) / qa;
-                cand[nc++] = std::fmax(s1, s2);
-                cand[nc++] = std::fmin(s1, s2);
+                cand[nc++] = fmax_i(s1, s2);
+                cand[nc++] = fmin_i(s1, s2);
             }
             for (int i = 0; i < nc; i++) {
                 double s = cand[i];
@@ -2967,7 +2967,7 @@ private:
                     for (int cy = 0; cy < ny; cy++) {
                         m.row.push_back(u32(m.spans.size()));
                         for (int cx = 0; cx < nx; cx++) {
-                            float c = float(std::fmin(1.0, cov[cy][cx]));
+                            float c = float(fmin_i(1.0, cov[cy][cx]));
                             if (c > 0) m.spans.push_back(Span{i32(fx) + cx, i32(fx) + cx + 1, c});
                         }
                     }
@@ -4071,7 +4071,7 @@ private:
                 double mnx = 1e300, mny = 1e300, mxx = -1e300, mxy = -1e300;
                 for (Pt c : {Pt{bb[0], bb[1]}, Pt{bb[2], bb[1]}, Pt{bb[0], bb[3]}, Pt{bb[2], bb[3]}}) {
                     Pt d = mm.apply(c);
-                    mnx = std::fmin(mnx, d.x); mxx = std::fmax(mxx, d.x); mny = std::fmin(mny, d.y); mxy = std::fmax(mxy, d.y);
+                    mnx = fmin_i(mnx, d.x); mxx = fmax_i(mxx, d.x); mny = fmin_i(mny, d.y); mxy = fmax_i(mxy, d.y);
                 }
                 if (std::isfinite(mnx) && std::isfinite(mxx) && std::isfinite(mny) && std::isfinite(mxy)) {
                     bx0 = std::clamp(int(std::floor(mnx)), 0, cv_.w); bx1 = std::clamp(int(std::ceil(mxx)), 0, cv_.w);

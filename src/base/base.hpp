@@ -20,6 +20,11 @@
 
 namespace parrocha {
 
+// std::fmin / std::fmax (a NaN argument yields the other one) without the libm call GCC emits for them.
+template <class T> inline T fmin_i(T a, T b) { return a < b ? a : (b == b ? b : a); }
+template <class T> inline T fmax_i(T a, T b) { return a > b ? a : (b == b ? b : a); }
+
+
 // ---- Platform helpers (Linux and macOS, x86-64 and ARM64) ----
 // The VM page size (4 KB on x86-64, 16 KB on Apple Silicon): every madvise range is aligned to it.
 size_t page_size();

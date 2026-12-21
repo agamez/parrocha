@@ -38,7 +38,7 @@ struct Rect {
     double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     bool empty() const { return !(x1 > x0 && y1 > y0); }
     Rect intersect(const Rect &o) const {
-        return {std::fmax(x0, o.x0), std::fmax(y0, o.y0), std::fmin(x1, o.x1), std::fmin(y1, o.y1)};
+        return {fmax_i(x0, o.x0), fmax_i(y0, o.y0), fmin_i(x1, o.x1), fmin_i(y1, o.y1)};
     }
     // As fmin/fmax (a NaN coordinate is ignored), written as comparisons so it inlines: the bounds never hold
     // NaN themselves, and a comparison with NaN is false.
