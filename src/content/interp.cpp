@@ -31,6 +31,14 @@
 namespace parrocha {
 namespace {
 
+// std::lround for x >= 0 (same result, half away from zero) without the libm call: the fractional part x − trunc(x)
+// is exact, so the comparison with 0.5 is too.
+inline int round_nonneg(double x) {
+    int r = int(x);
+    return x - double(r) >= 0.5 ? r + 1 : r;
+}
+
+
 constexpr double PI = 3.14159265358979323846;
 
 // ------------------------------------------------------------------------------------------ paths
@@ -2742,7 +2750,7 @@ private:
                 Pt q = inv.apply({x + 0.5, y + 0.5});
                 double s = param(q.x, q.y);
                 if (std::isnan(s)) { out[0] = out[1] = out[2] = out[3] = 0; continue; }
-                int i = std::clamp(int(std::lround(std::clamp(s, 0.0, 1.0) * (LUT - 1))), 0, LUT - 1);
+                int i = std::clamp(round_nonneg(std::clamp(s, 0.0, 1.0) * (LUT - 1)), 0, LUT - 1);
                 out[0] = lut[size_t(i) * 3]; out[1] = lut[size_t(i) * 3 + 1]; out[2] = lut[size_t(i) * 3 + 2];
                 out[3] = 1;
             }
@@ -4115,7 +4123,7 @@ private:
                             float r = tc->rgb[i * 3] + bc[0] * (1 - a), gg = tc->rgb[i * 3 + 1] + bc[1] * (1 - a), b = tc->rgb[i * 3 + 2] + bc[2] * (1 - a);
                             v = 0.3f * r + 0.59f * gg + 0.11f * b;
                         }
-                        q = int(std::lround(std::clamp(v, 0.f, 1.f) * 255));
+                        q = round_nonneg(std::clamp(v, 0.f, 1.f) * 255);
                     }
                     if (q != run_q) {
                         if (run_q > 0 && x > run_x) m->spans.push_back({run_x, x, run_q >= 255 ? 1.f : float(run_q) / 255.f});
@@ -4180,22 +4188,42 @@ private:
         if (pc_->active.count(id)) return false;
         const GState &G = g();
         int S = 8;
+        double need = 0;
+        int qstep = 0;
+        auto qsize = [](int k) { return (int(std::ceil(64.0 * std::exp2(k / 4.0))) + 7) & ~7; };
         if (big) {
             // Size from the form's own scale (not the rotated device box), in quarter-octave steps.
             double sxn = std::hypot(G.ctm.a, G.ctm.b) * std::fabs(v[2] - v[0]), syn = std::hypot(G.ctm.c, G.ctm.d) * std::fabs(v[3] - v[1]);
-            double need = std::fmax(64.0, std::fmax(sxn, syn));
-            S = int(std::ceil(64.0 * std::exp2(std::ceil(4.0 * std::log2(need / 64.0)) / 4.0)));
-            S = (S + 7) & ~7;
+            need = std::fmax(64.0, std::fmax(sxn, syn));
+            qstep = int(std::ceil(4.0 * std::log2(need / 64.0)));
+            S = qsize(qstep);
             if (S > 2048) return false;
         } else {
             while (S < ext) S *= 2;
         }
         auto hf = [](float f) { u32 u; std::memcpy(&u, &f, 4); return u64(u); };
-        u64 key = id * 0x9E3779B97F4A7C15ull ^ u64(S) * 0xC2B2AE3D27D4EB4Full;
-        for (float f : {G.fill[0], G.fill[1], G.fill[2], G.stroke[0], G.stroke[1], G.stroke[2], big ? 1.f : G.fa, big ? 1.f : G.sa})
-            key = (key ^ hf(f)) * 0x100000001B3ull;
-        if (big) key = (key ^ 0xB16) * 0x100000001B3ull;
+        auto key_of = [&](int s) {
+            u64 k = id * 0x9E3779B97F4A7C15ull ^ u64(s) * 0xC2B2AE3D27D4EB4Full;
+            for (float f : {G.fill[0], G.fill[1], G.fill[2], G.stroke[0], G.stroke[1], G.stroke[2], big ? 1.f : G.fa, big ? 1.f : G.sa})
+                k = (k ^ hf(f)) * 0x100000001B3ull;
+            if (big) k = (k ^ 0xB16) * 0x100000001B3ull;
+            return k;
+        };
+        u64 key = key_of(S);
         std::shared_ptr<PatternCtx::FormTex> tex;
+        // Group textures come in quarter-octave sizes; instances whose scales straddle a step would rebuild the
+        // whole nested chain at both sizes. A cached neighbour is used instead when it is larger (sampled finer
+        // than needed) or at most 3% short of the needed size.
+        static const bool no_near = getenv("PARROCHA_NONEARTEX") != nullptr;
+        if (big && !no_near && !pc_->form_tex.count(key)) {
+            const int up = qsize(qstep + 1), dn = qstep > 0 ? qsize(qstep - 1) : 0;
+            if (up <= 2048) {
+                if (auto it = pc_->form_tex.find(key_of(up)); it != pc_->form_tex.end() && it->second->S == up) { S = up; key = key_of(up); }
+            }
+            if (!pc_->form_tex.count(key) && dn >= 64 && dn >= 0.97 * need) {
+                if (auto it = pc_->form_tex.find(key_of(dn)); it != pc_->form_tex.end() && it->second->S == dn) { S = dn; key = key_of(dn); }
+            }
+        }
         static u64 cyc_build = 0, cyc_paint = 0, n_build = 0, n_paint = 0;
         static bool reg = [] { if (getenv("PARROCHA_OPPROF")) atexit([] { fprintf(stderr, "form_texture: build %llu x %.0fM cyc total, paint %llu x %.0fM cyc total\n", (unsigned long long)n_build, double(cyc_build) / 1e6, (unsigned long long)n_paint, double(cyc_paint) / 1e6); }); return true; }();
         (void)reg;
@@ -4262,11 +4290,14 @@ private:
                 for (int i = 0; i < 2; i++) q[j * 2 + i] = d2t.apply({xa + 0.25 + 0.5 * i, y + 0.25 + 0.5 * j});
             const double ax = d2t.a, bx = d2t.b;
             const int S1 = T.S - 1;
+            const double S1d = double(S1);
             const float *tex = T.rgba.data();
             for (int x = xa; x < xb; x++, out += 4) {
                 float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
                 for (int k = 0; k < 4; k++) {
-                    int tx = std::clamp(int(std::floor(q[k].x)), 0, S1), ty = std::clamp(int(std::floor(q[k].y)), 0, S1);
+                    // clamp(int(floor(v)), 0, S1) as trunc of v clamped to [0, S1] (NaN → 0, as before).
+                    auto ix = [S1d](double v) { return int(v > 0 ? (v < S1d ? v : S1d) : 0.0); };
+                    int tx = ix(q[k].x), ty = ix(q[k].y);
                     const float *p = tex + (size_t(ty) * size_t(T.S) + size_t(tx)) * 4;
                     a0 += p[0]; a1 += p[1]; a2 += p[2]; a3 += p[3];
                     q[k].x += ax;
@@ -4406,7 +4437,7 @@ private:
                     float rgb[3];
                     if (ci.conv) ci.conv->rgb(v, rgb);
                     else to_rgb(v, ci.n, rgb);
-                    for (int k = 0; k < 3; k++) o[k] = u8(std::lround(std::clamp(rgb[k], 0.f, 1.f) * 255));
+                    for (int k = 0; k < 3; k++) o[k] = u8(round_nonneg(std::clamp(rgb[k], 0.f, 1.f) * 255));
                 }
             }
         }
