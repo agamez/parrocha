@@ -264,7 +264,9 @@ InflateResult inflate(Bytes in, u64 max_out, u64 size_hint, const std::function<
                     if (op + len > max_out) { res.capped = true; return res; }
                     u8 *o = out.data() + op;
                     const u8 *src = o - d;
-                    if (d >= len) std::memcpy(o, src, len);
+                    // Fixed-size chunks (inlined loads and stores; a variable-length memcpy is a library call per
+                    // match). They may write up to 15 bytes past op + len: room() keeps 300 bytes free.
+                    if (d >= 16) for (u32 i = 0; i < len; i += 16) std::memcpy(o + i, src + i, 16);
                     else if (d == 1) std::memset(o, src[0], len);
                     else if (d >= 8) for (u32 i = 0; i < len; i += 8) std::memcpy(o + i, src + i, 8);
                     else for (u32 i = 0; i < len; i++) o[i] = src[i];  // overlapping copy
