@@ -1304,13 +1304,34 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
 #if PARROCHA_AVX2
             const __m256i vP = _mm256_set1_epi16(P), vQ = _mm256_set1_epi16(QI), vV = _mm256_set1_epi16(V),
                           vK = _mm256_set1_epi16(K), vR = _mm256_set1_epi16(RND);
-            for (int i = 0; i < mv; i += 16) {
-                const __m256i a = _mm256_load_si256((const __m256i *)(A + i)), b = _mm256_load_si256((const __m256i *)(B + i));
-                const __m256i lo = _mm256_mullo_epi16(a, b), hi = _mm256_mulhi_epi16(a, b);
-                const __m256i hm = _mm256_mulhi_epi16(_mm256_mullo_epi16(lo, vQ), vP);
-                const __m256i sv = _mm256_add_epi16(_mm256_sub_epi16(hi, hm), _mm256_add_epi16(vK, _mm256_load_si256((const __m256i *)(Cc + i))));
-                const __m256i q = _mm256_srai_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), sh);
-                _mm256_store_si256((__m256i *)(D + i), _mm256_sub_epi16(sv, _mm256_mullo_epi16(q, vP)));
+            // The shift count as an immediate (a count in a register costs an extra µop per vector).
+            auto kern = [&]<int SH>() {
+                for (int i = 0; i < mv; i += 16) {
+                    const __m256i a = _mm256_load_si256((const __m256i *)(A + i)), b = _mm256_load_si256((const __m256i *)(B + i));
+                    const __m256i lo = _mm256_mullo_epi16(a, b), hi = _mm256_mulhi_epi16(a, b);
+                    const __m256i hm = _mm256_mulhi_epi16(_mm256_mullo_epi16(lo, vQ), vP);
+                    const __m256i sv = _mm256_add_epi16(_mm256_sub_epi16(hi, hm), _mm256_add_epi16(vK, _mm256_load_si256((const __m256i *)(Cc + i))));
+                    const __m256i q = SH >= 0 ? _mm256_srai_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), SH < 0 ? 0 : SH)
+                                              : _mm256_sra_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), _mm_cvtsi32_si128(sh));
+                    _mm256_store_si256((__m256i *)(D + i), _mm256_sub_epi16(sv, _mm256_mullo_epi16(q, vP)));
+                }
+            };
+            switch (sh) {
+            case 1: kern.template operator()<1>(); break;
+            case 2: kern.template operator()<2>(); break;
+            case 3: kern.template operator()<3>(); break;
+            case 4: kern.template operator()<4>(); break;
+            case 5: kern.template operator()<5>(); break;
+            case 6: kern.template operator()<6>(); break;
+            case 7: kern.template operator()<7>(); break;
+            case 8: kern.template operator()<8>(); break;
+            case 9: kern.template operator()<9>(); break;
+            case 10: kern.template operator()<10>(); break;
+            case 11: kern.template operator()<11>(); break;
+            case 12: kern.template operator()<12>(); break;
+            case 13: kern.template operator()<13>(); break;
+            case 14: kern.template operator()<14>(); break;
+            default: kern.template operator()<-1>(); break;
             }
 #else
             PARROCHA_LANES_INDEPENDENT
