@@ -1991,20 +1991,41 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     std::vector<double> Rv(NR * W, 0.0), tort(D * W), st(D * W), delta(D * W, 0.0);
     double *R = Rv.data();
     for (size_t c = 0; c < consts.size(); c++) std::fill_n(R + (max_regs + c) * W, W, consts[c]);
+    static_assert(W <= 64);
     int lane[W];
     std::fill_n(lane, W, -1);
-    u64 done[W], pw[W], lam[W], rem[W];
+    // Per slot, with P the periods run so far: done = P - s0 (periods run on the lane), lam = P - b0 (Brent's
+    // steps since the tortoise was saved). evt: the first P at which the slot needs a look without a state match
+    // (done reaches count, lam reaches pw; 0 once its cycle is known: every period). Between events a period
+    // costs a few vector compares (empty slots and min_evt as scalars).
+    u64 s0[W], b0[W], pw[W], rem[W], evt[W];
+    std::fill_n(evt, W, ~u64(0));
+    // Bit j set where pred(j): plain loops over the slots that compile to vector compares.
+    auto bits = [](auto &&pred) {
+        u64 m = 0;
+        for (int j = 0; j < W; j++) m |= u64(pred(j)) << j;
+        return m;
+    };
     double mult[W];
     u8 det[W];
+    u64 P = 0, min_evt = ~u64(0), known = 0;  // known: slots whose cycle is known (det)
+    u64 empty = W == 64 ? ~u64(0) : (u64(1) << W) - 1;  // slots without a lane
+    size_t k0 = D;  // first register of the state proper (not a counter)
+    for (size_t k = 0; k < D; k++)
+        if (!(counters >> k & 1)) { k0 = k; break; }
+    size_t kf = k0;
     StreamOut so;
     int next = 0, live = 0;
-    auto load = [&](int j) {
-        if (next >= n) { lane[j] = -1; return; }
+    auto set_evt = [&](int j) { evt[j] = det[j] ? 0 : std::min(s0[j] + count, b0[j] + pw[j]); };
+    auto load = [&](int j) {  // next < n
         const int li = next++;
         lane[j] = li;
         for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = tort[k * W + size_t(j)] = cur[k * L + size_t(li)];
-        done[j] = 0, pw[j] = 1, lam[j] = 0, det[j] = 0, rem[j] = 0, mult[j] = 0;
+        s0[j] = P, b0[j] = P, pw[j] = 1, det[j] = 0, rem[j] = 0, mult[j] = 0;
+        set_evt(j);
+        min_evt = std::min(min_evt, evt[j]);
         live++;
+        empty &= ~(u64(1) << j);
     };
     auto retire = [&](int j) {  // the state in registers 0..D-1 is final
         const int li = lane[j];
@@ -2015,15 +2036,18 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         }
         live--;
         lane[j] = -1;
+        empty |= u64(1) << j;
+        known &= ~(u64(1) << j);
+        evt[j] = ~u64(0);  // empty slots never have timed events (min_evt below)
     };
     // Registers 0..D-1 (the incoming stack) are never written by `pre` or `then` (code generation does not free
     // or reuse input slots): each unit blends its outputs back into them. A slot is refilled at a period boundary.
     static_assert(W % 8 == 0);
     for (;;) {
-        for (int j = 0; j < W; j++)
-            if (lane[j] < 0) load(j);
+        while (empty && next < n) load(std::countr_zero(empty));
         if (live == 0) break;
-        u8 took[W] = {};  // some unit of the period took its then branch (otherwise the state is unchanged)
+        u8 took[W];  // some unit of the period took its then branch (otherwise the state is unchanged)
+        bool all_took = true;
         if (prs.size() == 1) {
             // One program: a false condition means a final state now (retired before `then`); every slot left is
             // true, or empty with garbage that is never read, so the outputs need no blend.
@@ -2033,9 +2057,18 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             const double *c = R + size_t(pr->cond) * W;
             int anyz = 0;
             for (int j = 0; j < W; j++) anyz |= int(c[j] == 0);
-            if (anyz)
-                for (int j = 0; j < W; j++)
-                    if (lane[j] >= 0 && c[j] == 0) retire(j);
+            if (anyz) {
+                bool retired = false;
+                for (u64 m = bits([&](int j) { return c[j] == 0; }) & ~empty; m; m &= m - 1) {
+                    retire(std::countr_zero(m));
+                    retired = true;
+                }
+                if (retired) {
+                    u64 me = ~u64(0);
+                    for (int j = 0; j < W; j++) me = std::min(me, evt[j]);
+                    min_evt = me;
+                }
+            }
             if (live == 0) continue;
             if (W == JIT_W && pr->jthen) {
                 pr->jthen(R);  // slots of retired lanes (cond 0) keep their state: they are never read again
@@ -2044,60 +2077,67 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 for (size_t o = 0; o < D; o++) std::memcpy(st.data() + o * W, R + size_t(pr->out_then[o]) * W, sizeof(double) * W);
                 std::memcpy(R, st.data(), sizeof(double) * D * W);
             }
-            std::fill_n(took, W, u8(1));
-        } else for (const Program *pr : prs) {
-            if (W == JIT_W && pr->jpre) pr->jpre(R);
-            else exec_blk<W>(pr->pre, R, 0, W, nullptr);
-            const double *c = R + size_t(pr->cond) * W;
-            int nt = 0;
-            for (int j = 0; j < W; j++) {
-                const u8 t = u8(c[j] != 0);
-                took[j] |= t;
-                nt += t;
+        } else {
+            std::fill_n(took, W, u8(0));
+            for (const Program *pr : prs) {
+                if (W == JIT_W && pr->jpre) pr->jpre(R);
+                else exec_blk<W>(pr->pre, R, 0, W, nullptr);
+                const double *c = R + size_t(pr->cond) * W;
+                int nt = 0;
+                for (int j = 0; j < W; j++) {
+                    const u8 t = u8(c[j] != 0);
+                    took[j] |= t;
+                    nt += t;
+                }
+                if (!nt) continue;  // identity in every slot
+                if (W == JIT_W && pr->jthen) { pr->jthen(R); continue; }
+                exec_blk<W>(pr->then_, R, 0, W, nullptr);
+                for (size_t o = 0; o < D; o++) {
+                    const double *t = R + size_t(pr->out_then[o]) * W, *e = R + o * W;
+                    double *d = st.data() + o * W;
+                    if (nt == W) std::memcpy(d, t, sizeof(double) * W);
+                    else for (int j = 0; j < W; j++) d[j] = c[j] != 0 ? t[j] : e[j];
+                }
+                std::memcpy(R, st.data(), sizeof(double) * D * W);
             }
-            if (!nt) continue;  // identity in every slot
-            if (W == JIT_W && pr->jthen) { pr->jthen(R); continue; }
-            exec_blk<W>(pr->then_, R, 0, W, nullptr);
-            for (size_t o = 0; o < D; o++) {
-                const double *t = R + size_t(pr->out_then[o]) * W, *e = R + o * W;
-                double *d = st.data() + o * W;
-                if (nt == W) std::memcpy(d, t, sizeof(double) * W);
-                else for (int j = 0; j < W; j++) d[j] = c[j] != 0 ? t[j] : e[j];
-            }
-            std::memcpy(R, st.data(), sizeof(double) * D * W);
+            u8 allt = 1;
+            for (int j = 0; j < W; j++) allt &= took[j];
+            all_took = allt;
         }
-        // Period boundary: row-wise passes over all slots (empty slots compute garbage that is never read).
-        u8 ev[W];
-        {
-            u64 *__restrict dn = done, *__restrict lm = lam;
-            const u64 *__restrict pv = pw;
-            u8 eqf[W], same[W];
-            for (int j = 0; j < W; j++) eqf[j] = 1, same[j] = u8(took[j] == 0);
-            for (size_t k = 0; k < D; k++) {
-                const u64 *__restrict a = reinterpret_cast<const u64 *>(R + k * W);
-                if (counters >> k & 1) continue;
-                const u64 *__restrict b = reinterpret_cast<const u64 *>(tort.data() + k * W);
-                for (int j = 0; j < W; j++) eqf[j] &= u8(a[j] == b[j]);
-            }
-            for (int j = 0; j < W; j++) {
-                dn[j]++;
-                lm[j]++;
-                ev[j] = u8(eqf[j] | same[j] | u8(lm[j] == pv[j]) | u8(dn[j] >= count) | u8(det[j]));
-            }
-            // A period in which no unit took its then branch left the state unchanged: a fixed point, so every
-            // later period is the identity.
-            for (int j = 0; j < W; j++) ev[j] |= u8(same[j] << 1);
-        }
+        // Period boundary. Slots to look at: a match of the first state register with the tortoise (a full match
+        // needs it), a timed event, or (several programs) no unit taking its then branch (a fixed point: every
+        // later period is the identity). Empty slots compute garbage that is never read.
+        P++;
         so.lane_units += u64(live) * prs.size();
-        for (int j = 0; j < W; j++) {
-            if ((j & 7) == 0) {  // skip 8 slots without events at once
-                u64 wv;
-                std::memcpy(&wv, ev + j, 8);
-                if (!wv) { j += 7; continue; }
+        u64 cand = 0;
+        const u64 seeking = ~empty & ~known;  // slots whose state is compared with the tortoise
+        if (k0 < D && seeking) {
+            auto row_eq = [&](size_t k) {
+                const u64 *__restrict a = reinterpret_cast<const u64 *>(R + k * W);
+                const u64 *__restrict b = reinterpret_cast<const u64 *>(tort.data() + k * W);
+                return bits([&](int j) { return a[j] == b[j]; });
+            };
+            // The row that last ruled out every slot usually does again (rows that never change, such as a
+            // pixel's coordinates, always match); otherwise the other rows until none is left.
+            u64 eqm = row_eq(kf) & seeking;
+            for (size_t k = 0; k < D && eqm; k++) {
+                if (k == kf || (counters >> k & 1)) continue;
+                eqm &= row_eq(k);
+                if (!eqm) kf = k;
             }
-            if (!ev[j] || lane[j] < 0) continue;
-            if (ev[j] & 2) { retire(j); continue; }
-            if (done[j] >= count) { retire(j); continue; }
+            cand = eqm;
+        } else if (k0 >= D) {
+            cand = seeking;
+        }
+        if (P >= min_evt) cand |= bits([&](int j) { return P >= evt[j]; });
+        if (!all_took) cand |= bits([&](int j) { return took[j] == 0; });
+        cand &= ~empty;
+        if (!cand) continue;
+        for (u64 m = cand; m; m &= m - 1) {
+            const int j = std::countr_zero(m);
+            if (!all_took && !took[j]) { retire(j); continue; }
+            const u64 done = P - s0[j], lam = P - b0[j];
+            if (done >= count) { retire(j); continue; }
             if (det[j]) {
                 if (--rem[j] == 0) retire(j);
                 continue;
@@ -2111,20 +2151,26 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 eq = a == b;
             }
             if (eq) {
-                const u64 Rp = count - done[j], r = Rp % lam[j], m = Rp / lam[j];
+                const u64 Rp = count - done, r = Rp % lam, mq = Rp / lam;
                 for (size_t k = 0; k < D; k++)
                     if (counters >> k & 1) delta[k * W + size_t(j)] = R[k * W + size_t(j)] - tort[k * W + size_t(j)];
                 det[j] = 1;
-                mult[j] = double(m);
+                known |= u64(1) << j;
+                mult[j] = double(mq);
                 rem[j] = r;
+                set_evt(j);
                 so.cycles++;
                 if (r == 0) retire(j);
-            } else if (lam[j] == pw[j]) {
+            } else if (lam == pw[j]) {
                 for (size_t k = 0; k < D; k++) tort[k * W + size_t(j)] = R[k * W + size_t(j)];
                 pw[j] *= 2;
-                lam[j] = 0;
+                b0[j] = P;
+                set_evt(j);
             }
         }
+        u64 me = ~u64(0);
+        for (int j = 0; j < W; j++) me = std::min(me, evt[j]);
+        min_evt = me;
     }
     return so;
 }
