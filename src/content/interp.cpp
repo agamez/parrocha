@@ -514,6 +514,7 @@ struct NestedClips {
     size_t log_pts = 0;
     float col_replay[3] = {1, 1, 1};  // colour when the log starts
     int NB;
+    std::vector<int> bnd;       // band k covers sample rows [bnd[k], bnd[k+1]) (whole pixel rows)
     std::vector<int> blo, bhi;  // per band: live sample rows [lo, hi)
     std::atomic<bool> bad{false};
     std::vector<u16> row_band;  // band of each pixel row
@@ -521,15 +522,46 @@ struct NestedClips {
 
     NestedClips(int w, int h) : W(w), H(h), R(h * S), a(size_t(R), 0), b(size_t(R), w * S),
                                  sum(size_t(w) * size_t(h) * 3, 0.f), bound{0, 0, double(w), double(h)} {
-        NB = std::max(1, std::min(h, 64));
+        static const int nb_max = getenv("PARROCHA_NC_BANDS") ? std::max(1, atoi(getenv("PARROCHA_NC_BANDS"))) : 64;
+        NB = std::max(1, std::min(h, nb_max));
+        bnd.resize(size_t(NB) + 1);
+        for (int k = 0; k <= NB; k++) bnd[size_t(k)] = int(i64(H) * k / NB) * S;
         blo.resize(size_t(NB));
         bhi.resize(size_t(NB));
         for (int k = 0; k < NB; k++) { blo[size_t(k)] = band_r0(k); bhi[size_t(k)] = band_r0(k + 1); }
         row_band.resize(size_t(h));  // built here: bin() runs on several threads
+        map_rows();
+    }
+    int band_r0(int k) const { return bnd[size_t(k)]; }
+    void map_rows() {
+        for (int y = 0; y < H; y++) row_band[size_t(y)] = 0;
         for (int k = 0; k < NB; k++)
             for (int y = band_r0(k) / S; y < band_r0(k + 1) / S; y++) row_band[size_t(y)] = u16(k);
+        for (int y = band_r0(NB) / S; y < H; y++) row_band[size_t(y)] = u16(NB - 1);
     }
-    int band_r0(int k) const { return int(i64(H) * k / NB) * S; }
+    // Re-split the bands over the rows still live: as the clips shrink, fixed bands would leave most threads
+    // without work. Rows outside every band's [lo, hi) are dead (b <= a) and stay so; boundaries stay on whole
+    // pixel rows, so bands never share a row of `sum`.
+    void rebalance() {
+        static const bool off = getenv("PARROCHA_NC_FIXED") != nullptr;
+        if (off) return;
+        int glo = R, ghi = 0;
+        for (int k = 0; k < NB; k++)
+            if (bhi[size_t(k)] > blo[size_t(k)]) { glo = std::min(glo, blo[size_t(k)]); ghi = std::max(ghi, bhi[size_t(k)]); }
+        if (ghi <= glo) return;
+        const int p0 = glo / S, p1 = (ghi + S - 1) / S, n = p1 - p0;
+        const int nb = std::min(NB, n);
+        for (int k = 0; k <= NB; k++) bnd[size_t(k)] = (k <= nb ? p0 + int(i64(n) * k / nb) : p1) * S;
+        for (int k = 0; k < NB; k++) {
+            int lo = std::max(bnd[size_t(k)], glo), hi = std::min(bnd[size_t(k) + 1], ghi);
+            blo[size_t(k)] = lo < hi ? lo : 0;
+            bhi[size_t(k)] = lo < hi ? hi : 0;
+        }
+        for (int y = 0; y < p0; y++) row_band[size_t(y)] = 0;
+        for (int k = 0; k < NB; k++)
+            for (int y = band_r0(k) / S; y < band_r0(k + 1) / S; y++) row_band[size_t(y)] = u16(k);
+        for (int y = p1; y < H; y++) row_band[size_t(y)] = u16(std::max(0, nb - 1));
+    }
 
     void commit(int r, i32 x0, i32 x1, const float c[3]) {
         if (x1 <= x0) return;
@@ -546,6 +578,7 @@ struct NestedClips {
     // Returns false once the clip sequence is known to be outside the model.
     bool clip(const Polys &poly) {
         any_clip = true;
+        n_clips++;
         const double m = 0.5 / S;
         bound = bound.intersect(Rect{poly.bbox.x0 - m, poly.bbox.y0 - m, poly.bbox.x1 + m, poly.bbox.y1 + m});
         if (!(std::isfinite(poly.bbox.y0) && std::isfinite(poly.bbox.y1))) bound = Rect::none();
@@ -555,15 +588,24 @@ struct NestedClips {
         return !bad;
     }
     // One band's sample rows through one clip (the serial algorithm restricted to [lo, hi) of the band).
-    void clip_band(const Ev &ev, int k, int &lo, int &hi, const float c[3], std::vector<double> &xs, std::vector<u8> &nx) {
+    // la/lb: the band's own copy of a/b (index r - base), so bands on different threads share no cache lines.
+    void clip_band(const Ev &ev, int k, int &lo, int &hi, const float c[3], std::vector<double> &xs, std::vector<u8> &nx,
+                   i32 *la, i32 *lb, int base) {
+        auto Aof = [&](int r) -> i32 & { return la[r - base]; };
+        auto Bof = [&](int r) -> i32 & { return lb[r - base]; };
         const Polys &poly = ev.p;
         double ymin = poly.bbox.y0, ymax = poly.bbox.y1;
         int r0 = std::max(lo, int(std::ceil(ymin * S - 0.5))), r1 = std::min(hi, int(std::floor(ymax * S - 0.5)) + 1);
         if (!(std::isfinite(ymin) && std::isfinite(ymax)) || r1 <= r0) { r0 = r1 = lo; }
-        for (int r = lo; r < r0; r++) commit(r, a[size_t(r)], b[size_t(r)], c), b[size_t(r)] = a[size_t(r)];
-        for (int r = std::max(r1, lo); r < hi; r++) commit(r, a[size_t(r)], b[size_t(r)], c), b[size_t(r)] = a[size_t(r)];
+        for (int r = lo; r < r0; r++) commit(r, Aof(r), Bof(r), c), Bof(r) = Aof(r);
+        for (int r = std::max(r1, lo); r < hi; r++) commit(r, Aof(r), Bof(r), c), Bof(r) = Aof(r);
         if (r1 <= r0) { lo = hi = 0; return; }
         int n = r1 - r0;
+        static const bool xstats = getenv("PARROCHA_XSTATS") != nullptr;
+        if (xstats) {
+            row_steps.fetch_add(u64(n), std::memory_order_relaxed);
+            edge_steps.fetch_add(u64(ev.off[size_t(k) + 1] - ev.off[size_t(k)]), std::memory_order_relaxed);
+        }
         if (nx.size() < size_t(n)) { nx.resize(size_t(n)); xs.resize(size_t(n) * 2); }
         std::fill_n(nx.begin(), n, u8(0));
         for (u32 ei = ev.off[size_t(k)]; ei < ev.off[size_t(k) + 1]; ei++) {
@@ -584,11 +626,11 @@ struct NestedClips {
             i32 c0 = 0, c1 = 0;
             if (k == 2) {
                 double v0 = xs[size_t(r - r0) * 2], v1 = xs[size_t(r - r0) * 2 + 1];
-                double x0 = std::fmin(v0, v1), x1 = std::fmax(v0, v1);
+                double x0 = std::min(v0, v1), x1 = std::max(v0, v1);  // finite crossings: as fmin/fmax, inlined
                 c0 = i32(std::clamp(std::ceil(x0 * S - 0.5), -1.0, double(W * S)));
                 c1 = i32(std::clamp(std::ceil(x1 * S - 0.5), -1.0, double(W * S)));
             } else if (k) { bad = true; return; }
-            i32 &A = a[size_t(r)], &B = b[size_t(r)];
+            i32 &A = Aof(r), &B = Bof(r);
             i32 na = std::max(A, c0), nb = std::min(B, c1);
             if (nb <= na) { commit(r, A, B, c); A = B = 0; continue; }
             commit(r, A, na, c);
@@ -597,7 +639,7 @@ struct NestedClips {
             nlo = std::min(nlo, r);
             nhi = std::max(nhi, r + 1);
         }
-        for (int r = r0; r < r1; r++) if (r < nlo || r >= nhi) a[size_t(r)] = b[size_t(r)] = 0;
+        for (int r = r0; r < r1; r++) if (r < nlo || r >= nhi) Aof(r) = Bof(r) = 0;
         lo = nlo; hi = std::max(nlo, nhi);
     }
     // Bins a clip's edges by the bands their sample rows touch (edge order kept within a band).
@@ -628,8 +670,18 @@ struct NestedClips {
         ev.edges.resize(cnt[size_t(NB)]);
         each([&](const Pt &A, const Pt &B, int ka, int kb) { for (int k = ka; k <= kb; k++) ev.edges[cnt[size_t(k)]++] = Edge{A, B}; });
     }
+    u64 cyc_bin = 0, cyc_bands = 0, n_replay = 0, n_clips = 0;
+    std::atomic<u64> row_steps{0}, edge_steps{0}, cpu_ns{0};
+    ~NestedClips() {
+        if (getenv("PARROCHA_TRAZA"))
+            fprintf(stderr, "nested clips: %llu clips, %llu replays, bin %.0fM cyc, bands %.0fM cyc (wall, main thread); %.1fM row steps, %.1fM band edges, bands CPU %.3fs\n",
+                    (unsigned long long)n_clips, (unsigned long long)n_replay, cyc_bin / 1e6, cyc_bands / 1e6, row_steps.load() / 1e6, edge_steps.load() / 1e6, cpu_ns.load() / 1e9);
+    }
     void replay() {
         if (log.empty()) return;
+        n_replay++;
+        u64 t0 = cycles();
+        rebalance();
         {
             std::atomic<size_t> ne{0};
             int nt = std::max(1, int(cpu_count()));
@@ -639,22 +691,34 @@ struct NestedClips {
                         if (!log[j].is_col) bin(log[j]);
             });
         }
+        u64 t1 = cycles();
+        cyc_bin += t1 - t0;
         auto band = [&](int k) {
             float c[3] = {col_replay[0], col_replay[1], col_replay[2]};
             std::vector<double> xs;
             std::vector<u8> nx;
             int &lo = blo[size_t(k)], &hi = bhi[size_t(k)];
+            const int base = band_r0(k), cnt = band_r0(k + 1) - base;
+            std::vector<i32> la(a.begin() + base, a.begin() + base + cnt), lb(b.begin() + base, b.begin() + base + cnt);
             for (const Ev &e : log) {
-                if (bad) return;
+                if (bad || lo >= hi) break;  // a dead band stays dead (clips only remove samples)
                 if (e.is_col) { std::copy(e.c, e.c + 3, c); continue; }
-                clip_band(e, k, lo, hi, c, xs, nx);
+                clip_band(e, k, lo, hi, c, xs, nx, la.data(), lb.data(), base);
             }
+            std::copy(la.begin(), la.end(), a.begin() + base);
+            std::copy(lb.begin(), lb.end(), b.begin() + base);
         };
         std::atomic<int> next{0};
         int nt = std::max(1, std::min(NB, int(cpu_count())));
         Pool::get().parallel_for(nt, [&](int) {
+            timespec t0;
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
             for (int k; (k = next.fetch_add(1)) < NB;) band(k);
+            timespec t1;
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+            cpu_ns.fetch_add(u64((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)), std::memory_order_relaxed);
         });
+        cyc_bands += cycles() - t1;
         log.clear();
         log_pts = 0;
         std::copy(col, col + 3, col_replay);
@@ -1113,7 +1177,9 @@ public:
         for (size_t i = 0; i < parts.size(); i++) {
             if (!parts[i].is(Kind::Stream)) continue;
             is_stream[i] = 1;
-            if (big_raw(parts[i], &raws[i])) { any = true; cap += raws[i].n * 64 + 1; }
+            // Streamed from 4 MiB compressed: the decode overlaps interpretation and splits over a few threads.
+            static const u64 min_stream = getenv("PARROCHA_STREAM_MIN_MB") ? u64(atoi(getenv("PARROCHA_STREAM_MIN_MB"))) << 20 : u64(4) << 20;
+            if (big_raw(parts[i], &raws[i], min_stream)) { any = true; cap += raws[i].n * 64 + 1; }
         }
         if (!any) return false;
         // Small parts are decoded here, on this thread (the document is not thread-safe).
@@ -4096,6 +4162,7 @@ private:
             }
             pc_->form_tex[key] = tex;
             cyc_build += cycles() - fc0;
+            if (op_prof_) fprintf(stderr, "form_texture build: form %llu S %d (device ext %.1f, big %d, depth %d) %.1fM cyc\n", (unsigned long long)id, S, ext, int(big), pc_->depth, double(cycles() - fc0) / 1e6);
         }
         u64 fc1 = cycles();
         n_paint++;

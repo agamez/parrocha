@@ -1403,6 +1403,7 @@ Result<PageInfo> Document::page(i64 index) {
     NodeInfo kid;
     std::vector<Obj> kv;
     bool index_tried = false;
+    int slim_levels = 0;  // consecutive descents that kept >= 15/16 of the parent's /Count
     for (;;) {
         // Chain-shaped tree: jump from the current level to the target's (see chain_validate). Same result as
         // descending level by level: each skipped level holds one page and the next node.
@@ -1496,9 +1497,12 @@ Result<PageInfo> Document::page(i64 index) {
         bool descended = false;
         for (const Obj &kref : kv) {
             if (++visited > budget_.max_tree_nodes) return fail(Err::Budget, "page tree too large");
-            // Deep tree: index every page-tree dict in parallel, once. Triggered by node count, or early when the
-            // walk has had to decode many object streams one by one (the expensive part).
-            if (!tree_index_ready_ && !index_tried && (visited == 4096 || (visited > 64 && objstms_.size() >= 16))) {
+            // Deep tree: index every page-tree dict in parallel, once. Triggered by node count, early when the
+            // walk has had to decode many object streams one by one (the expensive part), or as soon as the tree
+            // looks like a long chain: several levels in a row that each keep almost all of their parent's pages
+            // while the target is still thousands of pages away (balanced trees divide the count instead).
+            if (!tree_index_ready_ && !index_tried &&
+                (visited == 4096 || (visited > 64 && objstms_.size() >= 16) || (slim_levels >= 4 && left >= 4096))) {
                 index_tried = true;
                 double t0 = now();
                 (void)build_tree_index();
@@ -1519,6 +1523,7 @@ Result<PageInfo> Document::page(i64 index) {
             }
             i64 cnt = kid.count >= 0 ? kid.count : 0;
             if (left < cnt) {
+                slim_levels = cur.count > 0 && cnt * 16 >= cur.count * 15 ? slim_levels + 1 : 0;
                 if (!mark(kref)) return fail(Err::Syntax, "cycle in page tree");
                 absorb(kid);
                 std::swap(cur, kid);

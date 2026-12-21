@@ -40,11 +40,13 @@ struct Rect {
     Rect intersect(const Rect &o) const {
         return {std::fmax(x0, o.x0), std::fmax(y0, o.y0), std::fmin(x1, o.x1), std::fmin(y1, o.y1)};
     }
+    // As fmin/fmax (a NaN coordinate is ignored), written as comparisons so it inlines: the bounds never hold
+    // NaN themselves, and a comparison with NaN is false.
     void add(Pt p) {
-        x0 = std::fmin(x0, p.x);
-        y0 = std::fmin(y0, p.y);
-        x1 = std::fmax(x1, p.x);
-        y1 = std::fmax(y1, p.y);
+        x0 = p.x < x0 ? p.x : x0;
+        y0 = p.y < y0 ? p.y : y0;
+        x1 = p.x > x1 ? p.x : x1;
+        y1 = p.y > y1 ? p.y : y1;
     }
     static Rect none() { return {1e300, 1e300, -1e300, -1e300}; }
 };
