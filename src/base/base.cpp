@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
 #include <time.h>
@@ -49,6 +50,7 @@ void discard(void *p, size_t n) {
 unsigned cpu_count() {
     static const unsigned n = [] {
         unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+        if (const char *e = getenv("PARROCHA_THREADS"); e && atoi(e) > 0) return unsigned(atoi(e));
 #if defined(__APPLE__)
         int p = 0;
         size_t len = sizeof p;
