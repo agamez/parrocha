@@ -507,8 +507,7 @@ struct NestedClips {
         bool is_col;
         float c[3];
         Polys p;
-        std::vector<Edge> edges;  // binned by band (in edge order within a band), filled at replay
-        std::vector<u32> off;     // NB + 1
+        std::vector<u32> off;     // NB + 1: edge count prefix per band, filled at replay
     };
     std::vector<Ev> log;
     size_t log_pts = 0;
@@ -563,17 +562,23 @@ struct NestedClips {
         for (int y = p1; y < H; y++) row_band[size_t(y)] = u16(std::max(0, nb - 1));
     }
 
+    // Adds c once per sample of [x0, x1) to its pixel (x0 >= 0). Per pixel the sums stay in registers: the same
+    // float additions in the same order as one memory update per sample, without the store-to-load chain.
     void commit(int r, i32 x0, i32 x1, const float c[3]) {
         if (x1 <= x0) return;
         float *row = sum.data() + size_t(r / S) * size_t(W) * 3;
-        for (i32 x = x0; x < x1; x++) {
-            float *p = row + size_t(x / S) * 3;
-            p[0] += c[0]; p[1] += c[1]; p[2] += c[2];
+        const float c0 = c[0], c1 = c[1], c2 = c[2];
+        for (i32 x = x0; x < x1;) {
+            const i32 px = x / S, e = std::min(x1, (px + 1) * S);
+            float *p = row + size_t(px) * 3;
+            float s0 = p[0], s1 = p[1], s2 = p[2];
+            for (; x < e; x++) { s0 += c0; s1 += c1; s2 += c2; }
+            p[0] = s0; p[1] = s1; p[2] = s2;
         }
     }
     void set_col(const float c[3]) {
         std::copy(c, c + 3, col);
-        log.push_back(Ev{true, {c[0], c[1], c[2]}, {}, {}, {}});
+        log.push_back(Ev{true, {c[0], c[1], c[2]}, {}, {}});
     }
     // Returns false once the clip sequence is known to be outside the model.
     bool clip(const Polys &poly) {
@@ -582,19 +587,17 @@ struct NestedClips {
         const double m = 0.5 / S;
         bound = bound.intersect(Rect{poly.bbox.x0 - m, poly.bbox.y0 - m, poly.bbox.x1 + m, poly.bbox.y1 + m});
         if (!(std::isfinite(poly.bbox.y0) && std::isfinite(poly.bbox.y1))) bound = Rect::none();
-        log.push_back(Ev{false, {}, poly, {}, {}});
+        log.push_back(Ev{false, {}, poly, {}});
         log_pts += poly.pts.size();
-        if (log_pts > (size_t(1) << 20)) replay();
+        if (log_pts > (size_t(1) << 20)) replay_async();
         return !bad;
     }
     // One band's sample rows through one clip (the serial algorithm restricted to [lo, hi) of the band).
     // la/lb: the band's own copy of a/b (index r - base), so bands on different threads share no cache lines.
-    void clip_band(const Ev &ev, int k, int &lo, int &hi, const float c[3], std::vector<double> &xs, std::vector<u8> &nx,
-                   i32 *la, i32 *lb, int base) {
+    void clip_band(double ymin, double ymax, const Edge *e0, const Edge *e1, int &lo, int &hi, const float c[3],
+                   std::vector<double> &xs, std::vector<u8> &nx, i32 *la, i32 *lb, int base) {
         auto Aof = [&](int r) -> i32 & { return la[r - base]; };
         auto Bof = [&](int r) -> i32 & { return lb[r - base]; };
-        const Polys &poly = ev.p;
-        double ymin = poly.bbox.y0, ymax = poly.bbox.y1;
         int r0 = std::max(lo, int(std::ceil(ymin * S - 0.5))), r1 = std::min(hi, int(std::floor(ymax * S - 0.5)) + 1);
         if (!(std::isfinite(ymin) && std::isfinite(ymax)) || r1 <= r0) { r0 = r1 = lo; }
         for (int r = lo; r < r0; r++) commit(r, Aof(r), Bof(r), c), Bof(r) = Aof(r);
@@ -604,12 +607,12 @@ struct NestedClips {
         static const bool xstats = getenv("PARROCHA_XSTATS") != nullptr;
         if (xstats) {
             row_steps.fetch_add(u64(n), std::memory_order_relaxed);
-            edge_steps.fetch_add(u64(ev.off[size_t(k) + 1] - ev.off[size_t(k)]), std::memory_order_relaxed);
+            edge_steps.fetch_add(u64(e1 - e0), std::memory_order_relaxed);
         }
         if (nx.size() < size_t(n)) { nx.resize(size_t(n)); xs.resize(size_t(n) * 2); }
         std::fill_n(nx.begin(), n, u8(0));
-        for (u32 ei = ev.off[size_t(k)]; ei < ev.off[size_t(k) + 1]; ei++) {
-            const Pt A = ev.edges[ei].A, B = ev.edges[ei].B;
+        for (const Edge *ep = e0; ep != e1; ep++) {
+            const Pt A = ep->A, B = ep->B;
             int ra = std::max(r0, int(std::ceil(A.y * S - 0.5))), rb = std::min(r1, int(std::ceil(B.y * S - 0.5)));
             if (ra >= rb) continue;
             double inv = (B.x - A.x) / (B.y - A.y);
@@ -643,7 +646,14 @@ struct NestedClips {
         lo = nlo; hi = std::max(nlo, nhi);
     }
     // Bins a clip's edges by the bands their sample rows touch (edge order kept within a band).
-    void bin(Ev &ev) {
+    // Band-major replay data: each band reads its own edges and offsets sequentially, plus a small array of
+    // per-event bounds and colours, instead of touching every logged event's scattered allocations.
+    struct EvC { double y0, y1; float c[3]; bool is_col; };
+    std::vector<EvC> evc;
+    std::vector<std::vector<Edge>> bed;   // per band: edges of every event, in log order
+    std::vector<std::vector<u32>> boff;   // per band: event e's edges are bed[k][boff[k][e] .. boff[k][e+1])
+    // Counts a clip's edges per band (ev.off[k + 1] - ev.off[k]); with fill, writes them into bed at cur[k].
+    void bin(Ev &ev, u32 *cur = nullptr) {
         std::vector<u32> cnt(size_t(NB) + 1, 0);
         auto range = [&](const Pt &A, const Pt &B, int *ka, int *kb) {
             int ra = std::max(0, int(std::ceil(A.y * S - 0.5))), rb = std::min(R, int(std::ceil(B.y * S - 0.5)));
@@ -664,46 +674,110 @@ struct NestedClips {
                 }
             }
         };
+        if (cur) {
+            each([&](const Pt &A, const Pt &B, int ka, int kb) { for (int k = ka; k <= kb; k++) bed[size_t(k)][cur[k]++] = Edge{A, B}; });
+            return;
+        }
         each([&](const Pt &, const Pt &, int ka, int kb) { for (int k = ka; k <= kb; k++) cnt[size_t(k) + 1]++; });
         for (int k = 0; k < NB; k++) cnt[size_t(k) + 1] += cnt[size_t(k)];
         ev.off = cnt;
-        ev.edges.resize(cnt[size_t(NB)]);
-        each([&](const Pt &A, const Pt &B, int ka, int kb) { for (int k = ka; k <= kb; k++) ev.edges[cnt[size_t(k)]++] = Edge{A, B}; });
     }
     u64 cyc_bin = 0, cyc_bands = 0, n_replay = 0, n_clips = 0;
     std::atomic<u64> row_steps{0}, edge_steps{0}, cpu_ns{0};
     ~NestedClips() {
+        wait_async();
         if (getenv("PARROCHA_TRAZA"))
             fprintf(stderr, "nested clips: %llu clips, %llu replays, bin %.0fM cyc, bands %.0fM cyc (wall, main thread); %.1fM row steps, %.1fM band edges, bands CPU %.3fs\n",
                     (unsigned long long)n_clips, (unsigned long long)n_replay, cyc_bin / 1e6, cyc_bands / 1e6, row_steps.load() / 1e6, edge_steps.load() / 1e6, cpu_ns.load() / 1e9);
     }
+    // Replays: a full log is handed to a background thread (one at a time, in order) while the interpreter keeps
+    // logging; replay() waits for it and then replays the rest here. Results do not depend on the timing.
+    std::thread rp_;
+    std::vector<Ev> pend_;
+    float col_pend_[3] = {1, 1, 1};
+    void wait_async() { if (rp_.joinable()) rp_.join(); }
+    void replay_async() {
+        static const bool sync = getenv("PARROCHA_NC_SYNC") != nullptr;
+        if (sync) { replay(); return; }
+        wait_async();
+        pend_.swap(log);
+        log.clear();
+        log_pts = 0;
+        std::copy(col_replay, col_replay + 3, col_pend_);
+        std::copy(col, col + 3, col_replay);
+        rp_ = std::thread([this] { tune_thread(); replay_log(pend_, col_pend_); });
+    }
     void replay() {
+        wait_async();
+        replay_log(log, col_replay);
+        log.clear();
+        log_pts = 0;
+        std::copy(col, col + 3, col_replay);
+    }
+    void replay_log(std::vector<Ev> &log, const float col_start[3]) {
         if (log.empty()) return;
         n_replay++;
         u64 t0 = cycles();
         rebalance();
+        const size_t L = log.size();
         {
+            const int nt = std::max(1, int(cpu_count()));
             std::atomic<size_t> ne{0};
-            int nt = std::max(1, int(cpu_count()));
-            Pool::get().parallel_for(nt, [&](int) {
-                for (size_t e; (e = ne.fetch_add(64)) < log.size();)
-                    for (size_t j = e; j < std::min(log.size(), e + 64); j++)
+            Pool::get().parallel_for(nt, [&](int) {  // counts per band
+                for (size_t e; (e = ne.fetch_add(64)) < L;)
+                    for (size_t j = e; j < std::min(L, e + 64); j++)
                         if (!log[j].is_col) bin(log[j]);
+            });
+            bed.resize(size_t(NB));
+            boff.resize(size_t(NB));
+            std::atomic<int> nk{0};
+            Pool::get().parallel_for(nt, [&](int) {  // per band offsets
+                for (int k; (k = nk.fetch_add(1)) < NB;) {
+                    std::vector<u32> &o = boff[size_t(k)];
+                    o.resize(L + 1);
+                    u32 run = 0;
+                    for (size_t j = 0; j < L; j++) {
+                        o[j] = run;
+                        if (!log[j].is_col) run += log[j].off[size_t(k) + 1] - log[j].off[size_t(k)];
+                    }
+                    o[L] = run;
+                    bed[size_t(k)].resize(run);
+                }
+            });
+            evc.resize(L);
+            ne = 0;
+            Pool::get().parallel_for(nt, [&](int) {  // edges into the band arrays; compact event records
+                std::vector<u32> cur(static_cast<size_t>(NB), 0u);
+                for (size_t e; (e = ne.fetch_add(64)) < L;)
+                    for (size_t j = e; j < std::min(L, e + 64); j++) {
+                        Ev &ev = log[j];
+                        EvC &E = evc[j];
+                        E.is_col = ev.is_col;
+                        std::copy(ev.c, ev.c + 3, E.c);
+                        E.y0 = ev.p.bbox.y0;
+                        E.y1 = ev.p.bbox.y1;
+                        if (ev.is_col) continue;
+                        for (int k = 0; k < NB; k++) cur[size_t(k)] = boff[size_t(k)][j];
+                        bin(ev, cur.data());
+                    }
             });
         }
         u64 t1 = cycles();
         cyc_bin += t1 - t0;
         auto band = [&](int k) {
-            float c[3] = {col_replay[0], col_replay[1], col_replay[2]};
+            float c[3] = {col_start[0], col_start[1], col_start[2]};
             std::vector<double> xs;
             std::vector<u8> nx;
             int &lo = blo[size_t(k)], &hi = bhi[size_t(k)];
             const int base = band_r0(k), cnt = band_r0(k + 1) - base;
             std::vector<i32> la(a.begin() + base, a.begin() + base + cnt), lb(b.begin() + base, b.begin() + base + cnt);
-            for (const Ev &e : log) {
+            const Edge *ed = bed[size_t(k)].data();
+            const u32 *of = boff[size_t(k)].data();
+            for (size_t j = 0; j < L; j++) {
                 if (bad || lo >= hi) break;  // a dead band stays dead (clips only remove samples)
+                const EvC &e = evc[j];
                 if (e.is_col) { std::copy(e.c, e.c + 3, c); continue; }
-                clip_band(e, k, lo, hi, c, xs, nx, la.data(), lb.data(), base);
+                clip_band(e.y0, e.y1, ed + of[j], ed + of[j + 1], lo, hi, c, xs, nx, la.data(), lb.data(), base);
             }
             std::copy(la.begin(), la.end(), a.begin() + base);
             std::copy(lb.begin(), lb.end(), b.begin() + base);
@@ -719,9 +793,6 @@ struct NestedClips {
             cpu_ns.fetch_add(u64((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)), std::memory_order_relaxed);
         });
         cyc_bands += cycles() - t1;
-        log.clear();
-        log_pts = 0;
-        std::copy(col, col + 3, col_replay);
     }
     // Superset of the live samples' bounds, without replaying (for the cover test of fills).
     Rect live_bound() const { return bound; }
