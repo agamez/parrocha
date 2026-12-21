@@ -115,6 +115,45 @@ Result<u32> parse_proc(Bytes b, size_t &i, Parsed &out, int depth) {
             pending.clear();
         } else {
             if (!pending.empty()) return fail(Err::Syntax, "type 4: stray procedure");
+            const u8 c0 = u8(w[0]);
+            if (!std::isdigit(c0) && c0 != '-' && c0 != '+' && c0 != '.') {  // not a number: strtod would refuse
+                it.kind = Item::Word;
+                it.word = w;
+                out.procs[me].push_back(it);
+                continue;
+            }
+            // Plain [-+]digits[.digits] with at most 15 digits: an exact integer over an exact power of ten, one
+            // correctly rounded division, so the same double as strtod.
+            {
+                static const double p10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+                size_t k = 0;
+                const bool neg = w[0] == '-';
+                if (w[0] == '-' || w[0] == '+') k++;
+                u64 mant = 0;
+                int nd = 0, scale = 0;
+                bool dot = false, ok = true;
+                for (; k < w.size(); k++) {
+                    const char ch = w[k];
+                    if (ch >= '0' && ch <= '9') {
+                        mant = mant * 10 + u64(ch - '0');
+                        nd++;
+                        if (dot) scale++;
+                    } else if (ch == '.' && !dot) {
+                        dot = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && nd > 0 && nd <= 15) {
+                    const double v = double(mant) / p10[scale];
+                    it.kind = Item::Num;
+                    it.num = neg ? -v : v;
+                    it.is_int = !dot;
+                    out.procs[me].push_back(it);
+                    continue;
+                }
+            }
             char *e = nullptr;
             std::string tmp(w);
             double v = strtod(tmp.c_str(), &e);
@@ -469,6 +508,9 @@ struct Program {
     // : slot o. Each is checked bit for bit against exec_blk when compiled.
     void (*jpre)(double *) = nullptr;
     void (*jthen)(double *) = nullptr;
+    // `then_` storing slot o = out_then[o] in every lane, with no blend: for the one-program streaming path, where
+    // every slot whose condition is false was emptied before `then` (its registers are never read again).
+    void (*jthen_all)(double *) = nullptr;
 };
 
 }  // namespace
@@ -1782,7 +1824,8 @@ bool jit_op(const Instr &in) {
 // Compiles `code` for rows of JIT_W doubles starting at x0. pre mode: stores every register written. then mode
 // (out != nullptr): slot o (o < D) = cond != 0 ? reg[out[o]] : slot o. Registers >= cbase are constant rows
 // (the same value in every lane), loaded once. Returns empty code when unsupported.
-std::vector<u32> jit_emit(const std::vector<Instr> &code, size_t NR, u16 cbase, const u16 *out, size_t D, u16 cond) {
+std::vector<u32> jit_emit(const std::vector<Instr> &code, size_t NR, u16 cbase, const u16 *out, size_t D, u16 cond,
+                          bool blend = true) {
     // v31 = 1.0, v28..v30 scratch; registers are allocated from v0..v7 and v16..v27 (v8..v15 are callee-saved).
     constexpr int V1 = 31, S0 = 30, S1 = 29, S2 = 28, MAXV = 20;
     static constexpr int PHYS[MAXV] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
@@ -1874,11 +1917,17 @@ std::vector<u32> jit_emit(const std::vector<Instr> &code, size_t NR, u16 cbase, 
         // Every value is in a register before the first store (an output may be a slot stored earlier).
         std::vector<int> nw(D), old(D);
         for (size_t o = 0; o < D; o++) nw[o] = use(out[o]);
-        for (size_t o = 0; o < D; o++) old[o] = use(u16(o));
-        const int c = use(cond);
         if (fail) return {};
         for (size_t o = 0; o < D; o++)
             if (written[o]) return {};  // a then section never writes an input slot; refuse rather than guess
+        if (!blend) {
+            for (size_t o = 0; o < D; o++) bd.str_q(nw[o], 0, u32(o) * ROW);
+            goto done;
+        }
+        for (size_t o = 0; o < D; o++) old[o] = use(u16(o));
+        {
+        const int c = use(cond);
+        if (fail) return {};
         if (written[cond]) return {};   // the condition must be the one `pre` computed (single-program path)
         bd.fcmeq0(S1, c);
         bd.mvn(S1, S1);  // cond != 0
@@ -1887,7 +1936,9 @@ std::vector<u32> jit_emit(const std::vector<Instr> &code, size_t NR, u16 cbase, 
             bd.bsl(S2, nw[o], old[o]);
             bd.str_q(S2, 0, u32(o) * ROW);
         }
+        }
     }
+    done:
     // Prologue: 1.0, immediates and constant rows; then the loop over JIT_W / 2 pairs of lanes.
     const double one = 1.0;
     u64 ob;
@@ -1936,10 +1987,10 @@ void jit_programs(Type4::Impl &I) {
     int npre = 0, nthen = 0, nbad = 0;
     for (Program &pr : I.programs) {
         if (!pr.has_if || !pr.identity_on_false || pr.out_then.size() != pr.din) continue;
-        for (int sec = 0; sec < 2; sec++) {
+        for (int sec = 0; sec < 3; sec++) {  // pre, then (blended), then (every lane)
             const std::vector<Instr> &code = sec == 0 ? pr.pre : pr.then_;
             if (sec == 0 && code.empty()) continue;
-            std::vector<u32> w = jit_emit(code, NR, I.max_regs, sec == 0 ? nullptr : pr.out_then.data(), pr.din, pr.cond);
+            std::vector<u32> w = jit_emit(code, NR, I.max_regs, sec == 0 ? nullptr : pr.out_then.data(), pr.din, pr.cond, sec != 2);
             if (w.empty()) continue;
             auto mem = std::make_unique<a64::ExecMem>(w);
             if (!mem->ok()) continue;
@@ -1958,13 +2009,13 @@ void jit_programs(Type4::Impl &I) {
                     std::vector<double> st(pr.din * JIT_W);
                     for (size_t o = 0; o < pr.din; o++)
                         for (int j = 0; j < JIT_W; j++)
-                            st[o * JIT_W + j] = c[j] != 0 ? R1[size_t(pr.out_then[o]) * JIT_W + j] : R1[o * JIT_W + j];
+                            st[o * JIT_W + j] = c[j] != 0 || sec == 2 ? R1[size_t(pr.out_then[o]) * JIT_W + j] : R1[o * JIT_W + j];
                     fn(R2.data());
                     ok = same_bits(st.data(), R2.data(), pr.din * JIT_W);
                 }
             }
             if (!ok) { nbad++; continue; }
-            (sec == 0 ? pr.jpre : pr.jthen) = fn;
+            (sec == 0 ? pr.jpre : sec == 1 ? pr.jthen : pr.jthen_all) = fn;
             (sec == 0 ? npre : nthen)++;
             I.jit.push_back(std::move(mem));
         }
@@ -2070,7 +2121,9 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 }
             }
             if (live == 0) continue;
-            if (W == JIT_W && pr->jthen) {
+            if (W == JIT_W && pr->jthen_all) {
+                pr->jthen_all(R);  // slots of retired lanes (cond 0) are overwritten: they are never read again
+            } else if (W == JIT_W && pr->jthen) {
                 pr->jthen(R);  // slots of retired lanes (cond 0) keep their state: they are never read again
             } else {
                 exec_blk<W>(pr->then_, R, 0, W, nullptr);
