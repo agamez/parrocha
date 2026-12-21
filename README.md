@@ -75,7 +75,11 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   split at block boundaries, release of consumed pages), CCITT G3/G4, baseline JPEG, LZW, ASCII85/hex, run-length,
   PNG/TIFF predictors. Not yet: JBIG2, JPEG 2000, progressive JPEG.
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order) feeds the interpreter, which
-  records paths, text, images and shadings into bands painted by a separate thread while parsing continues.
+  records paths, text, images and shadings into display-list batches painted by a separate thread while parsing
+  continues. Between the two, job threads prepare each batch (flattening fills, the coverage of sub-pixel shapes,
+  the dust boxes of strings of sub-pixel glyphs) so the painter only composites, in order
+  (`PARROCHA_NOPREP=1`, `PARROCHA_NOTEXTDEFER=1`); a large hairline stroke is deposited on a job thread in
+  parallel row bands while the interpreter goes on (`PARROCHA_NOHAIRASYNC=1`). The result is identical either way.
 - **Rasteriser**: anti-aliased scan conversion into span masks, non-zero and even-odd, with clip intersection
   on spans; 8-bit RGBA compositing with all PDF blend modes (including over transparent backdrops, per
   ISO 32000 §11.3.6), soft masks and transparency groups rendered as textures.

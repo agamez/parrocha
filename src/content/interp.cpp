@@ -23,6 +23,8 @@
 #include <sys/mman.h>
 #include <mutex>
 #include <condition_variable>
+#include <deque>
+#include <future>
 #include <map>
 #include <chrono>
 #include <memory>
@@ -84,21 +86,25 @@ struct Path {
 
 // Flattens a path through matrix `m` into polylines; `tol` is the flattening tolerance in output units.
 // `closed` (optional) receives, per subpath, whether it was explicitly closed.
-void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bool> *closed = nullptr) {
-    out.clear();
-    if (closed) closed->clear();
+// The points flatten() emits, as calls: move(Pt), line(Pt), close() (after a close the current point is the
+// subpath's first point, as in Polys: a line before any move starts the first subpath).
+template <class Move, class Line, class Close>
+void flatten_visit(const Path &p, const Mat &m, double tol, Move &&move, Line &&line, Close &&close) {
     size_t k = 0;
-    Pt last{};
+    Pt last{}, sub0{};
+    bool any = false;
     for (Verb v : p.verbs) {
         switch (v) {
         case Verb::Move:
             last = m.apply(p.pts[k++]);
-            out.move(last);
-            if (closed) closed->push_back(false);
+            sub0 = last;
+            any = true;
+            move(last);
             break;
         case Verb::Line:
             last = m.apply(p.pts[k++]);
-            out.line(last);
+            if (!any) { sub0 = last; any = true; }
+            line(last);
             break;
         case Verb::Cubic: {
             Pt a = last, b = m.apply(p.pts[k]), c = m.apply(p.pts[k + 1]), d = m.apply(p.pts[k + 2]);
@@ -112,17 +118,34 @@ void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bo
             for (int i = 1; i <= n; i++) {
                 double t = double(i) / n, u = 1 - t;
                 double w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
-                out.line({w0 * a.x + w1 * b.x + w2 * c.x + w3 * d.x, w0 * a.y + w1 * b.y + w2 * c.y + w3 * d.y});
+                Pt q{w0 * a.x + w1 * b.x + w2 * c.x + w3 * d.x, w0 * a.y + w1 * b.y + w2 * c.y + w3 * d.y};
+                if (!any) { sub0 = q; any = true; }
+                line(q);
             }
             last = d;
             break;
         }
         case Verb::Close:
-            if (closed && !closed->empty()) closed->back() = true;
-            if (!out.starts.empty()) last = out.pts[out.starts.back()];
+            close();
+            if (any) last = sub0;
             break;
         }
     }
+}
+
+void flatten(const Path &p, const Mat &m, double tol, Polys &out, std::vector<bool> *closed = nullptr) {
+    out.clear();
+    if (closed) closed->clear();
+    flatten_visit(
+        p, m, tol,
+        [&](Pt q) {
+            out.move(q);
+            if (closed) closed->push_back(false);
+        },
+        [&](Pt q) { out.line(q); },
+        [&] {
+            if (closed && !closed->empty()) closed->back() = true;
+        });
 }
 
 // Points flatten(p, m, tol) emits, for reserving (same segment counts).
@@ -1056,8 +1079,11 @@ public:
     // Display-list batches: flat arrays, recycled, so a fill costs a few appends (no allocation).
     struct DustRow { int y; u8 ns; Span sp[2]; float col[3]; float a; };
     struct GDustRec { double x0, y0, b, inv; };
+    // A string of dust glyphs (show_text's fast path), expanded into GDustRecs by prepare(): everything the
+    // per-glyph loop reads, captured when the string is shown.
+    struct GStrRec { Mat D0; double m0a, m0b, ox, oy, em, r, tfs, tc, tw, th; const FontEntry *fe; u32 s, n; };
     struct PCmd {
-        enum Kind : u8 { Fill, PathFill, Dust, GDust, Fn } kind;
+        enum Kind : u8 { Fill, PathFill, Dust, GDust, Fn, GStr } kind;
         Mat m;  // PathFill: user space to device
         u8 rule = 0;
         float col[3] = {0, 0, 0};
@@ -1074,8 +1100,29 @@ public:
         std::vector<std::function<void()>> fns;
         std::vector<Verb> verbs;
         std::vector<GDustRec> gdust;
-        void clear() { cmds.clear(); pts.clear(); starts.clear(); clips.clear(); dust.clear(); fns.clear(); verbs.clear(); gdust.clear(); }
-        bool full() const { return cmds.size() >= 4096 || pts.size() >= (size_t(1) << 18) || dust.size() >= 16384 || gdust.size() >= 32768; }
+        std::vector<GStrRec> gstr;
+        std::string chars;
+        std::vector<GDustRec> gd2;  // expanded GStr commands
+        // Filled in by prepare() on a job thread, before the painter replays the batch: per command, its
+        // sub-pixel coverage (kind 1), its flattened outline (2: PathFill; 5: a big one, in fpolys), or "not
+        // sub-pixel" (3: Fill).
+        struct Prep {
+            u8 kind = 0, h = 0, row1 = 0, n = 0;
+            i32 y0 = 0;
+            Span sp[4];
+            u32 a = 0, np = 0, s0 = 0, ns = 0;
+            Rect bbox;
+        };
+        std::vector<Prep> prep;
+        std::vector<Pt> fpts;
+        std::vector<u32> fstarts;
+        std::vector<Polys> fpolys;  // big outlines, moved here whole (kind 5)
+        std::shared_future<void> ready;
+        void clear() {
+            cmds.clear(); pts.clear(); starts.clear(); clips.clear(); dust.clear(); fns.clear(); verbs.clear(); gdust.clear();
+            prep.clear(); fpts.clear(); fstarts.clear(); fpolys.clear(); ready = {}; gstr.clear(); chars.clear(); gd2.clear();
+        }
+        bool full() const { return cmds.size() >= 4096 || pts.size() >= (size_t(1) << 18) || dust.size() >= 16384 || gdust.size() >= 32768 || chars.size() >= 32768; }
     };
     struct Painter {
         std::thread th;
@@ -1144,6 +1191,48 @@ public:
         c->n++;
         if (pb_->full()) push_batch();
     }
+    void defer_gstr(const GStrRec &r, const std::string &str, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+        PCmd *c = pb_->cmds.empty() ? nullptr : &pb_->cmds.back();
+        if (!c || c->kind != PCmd::GStr || c->alpha != alpha || c->col[0] != col[0] || c->col[1] != col[1] || c->col[2] != col[2] ||
+            pb_->clips[c->clip] != clip) {
+            PCmd n;
+            n.kind = PCmd::GStr;
+            std::copy(col, col + 3, n.col);
+            n.alpha = alpha;
+            n.clip = clip_index(clip);
+            n.a = u32(pb_->gstr.size());
+            pb_->cmds.push_back(n);
+            c = &pb_->cmds.back();
+        }
+        GStrRec g = r;
+        g.s = u32(pb_->chars.size());
+        g.n = u32(str.size());
+        pb_->chars += str;
+        pb_->gstr.push_back(g);
+        c->n++;
+        if (pb_->full()) push_batch();
+    }
+    // The dust boxes of a deferred string: show_text's fast loop and paint_glyph_dust, same arithmetic.
+    static void expand_gstr(const GStrRec &g, const char *str, double W, double H, std::vector<GDustRec> &out) {
+        const FontEntry *fe = g.fe;
+        double X = 0;
+        for (u32 i = 0; i < g.n; i++) {
+            const unsigned char ch = static_cast<unsigned char>(str[i]);
+            const double ox = g.ox + X * g.m0a, oy = g.oy + X * g.m0b;
+            if (ox > -g.r && oy > -g.r && ox < W + g.r && oy < H + g.r && !fe->names[ch].empty() && fe->dust_have[ch]) {
+                Mat Dk = g.D0;
+                Dk.e += X * g.m0a;
+                Dk.f += X * g.m0b;
+                const double a = fe->dust_area[ch] * std::fabs(Dk.det());
+                if (a >= 0 && std::isfinite(a) && a > 0) {
+                    const Pt c = Dk.apply({fe->dust_cx[ch], fe->dust_cy[ch]});
+                    const double b = std::max(0.05, g.em * 0.5);
+                    out.push_back(GDustRec{c.x - b / 2, c.y - b / 2, b, std::min(1.0, a) / (b * b)});
+                }
+            }
+            X += (fe->widths[ch] * g.tfs + g.tc + (ch == 32 ? g.tw : 0)) * g.th;
+        }
+    }
     void defer_dust_row(const DustRow &r) {
         if (pb_->cmds.empty() || pb_->cmds.back().kind != PCmd::Dust) {
             PCmd c;
@@ -1165,6 +1254,12 @@ public:
     }
     void push_batch() {
         if (pb_->cmds.empty()) return;
+        if (!no_prep_) {
+            auto pr = std::make_shared<std::promise<void>>();
+            pb_->ready = pr->get_future().share();
+            PBatch *bp = pb_.get();
+            jobs().submit([this, bp, pr] { prepare(*bp); pr->set_value(); });
+        }
         Painter &P = *painter_;
         std::unique_ptr<PBatch> next;
         {
@@ -1184,8 +1279,104 @@ public:
         std::unique_lock<std::mutex> lk(P.mu);
         P.cv.wait(lk, [&] { return P.head == P.q.size() && !P.busy; });
     }
-    void replay(PBatch &b, Polys &tmp, Path &tpath) {
-        for (const PCmd &c : b.cmds) {
+    // The painter's part of a prepared fill (see prepare): the same paint as paint_polys_at.
+    void paint_prepared(PBatch &b, const PCmd &c, const PBatch::Prep &r, Polys &tmp, SpanMask &sm) {
+        if (r.kind == 1) {
+            if (!r.n) return;
+            sm.y0 = r.y0;
+            sm.h = r.h;
+            sm.row.clear();
+            sm.row.push_back(0);
+            if (r.h == 2) sm.row.push_back(r.row1);
+            sm.row.push_back(r.n);
+            sm.spans.assign(r.sp, r.sp + r.n);
+            cv_.paint(sm, c.col, c.alpha, b.clips[c.clip].get());
+            return;
+        }
+        if (r.kind == 5) {
+            paint_polys_rest(b.fpolys[r.a], Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
+            return;
+        }
+        if (r.kind == 2) {
+            tmp.pts.assign(b.fpts.begin() + r.a, b.fpts.begin() + r.a + r.np);
+            tmp.starts.assign(b.fstarts.begin() + r.s0, b.fstarts.begin() + r.s0 + r.ns);
+            tmp.bbox = r.bbox;
+        } else {
+            tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+            tmp.starts.assign(b.starts.begin() + c.s0, b.starts.begin() + c.s0 + c.ns);
+            tmp.bbox = c.bbox;
+        }
+        paint_polys_rest(tmp, Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
+    }
+    // Runs on a job thread, for a whole batch, while the painter composites earlier ones: flattening and sub-pixel
+    // coverage read only the batch (and the canvas size), so batches prepare in parallel.
+    void prepare(PBatch &b) const {
+        b.prep.assign(b.cmds.size(), PBatch::Prep{});
+        b.fpts.clear();
+        b.fstarts.clear();
+        Polys tmp;
+        Path tpath;
+        SpanMask m;
+        for (size_t i = 0; i < b.cmds.size(); i++) {
+            const PCmd &c = b.cmds[i];
+            PBatch::Prep &r = b.prep[i];
+            if (c.kind == PCmd::PathFill) {
+                tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
+                tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                flatten(tpath, c.m, tol(), tmp);
+            } else if (c.kind == PCmd::Fill) {
+                tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                tmp.starts.assign(b.starts.begin() + c.s0, b.starts.begin() + c.s0 + c.ns);
+                tmp.bbox = c.bbox;
+            } else if (c.kind == PCmd::GStr) {
+                r.a = u32(b.gd2.size());
+                for (u32 k = 0; k < c.n; k++) {
+                    const GStrRec &g = b.gstr[c.a + k];
+                    expand_gstr(g, b.chars.data() + g.s, cv_.w, cv_.h, b.gd2);
+                }
+                r.np = u32(b.gd2.size() - r.a);
+                r.kind = 4;
+                continue;
+            } else {
+                continue;
+            }
+            if (small_cover(tmp, m)) {
+                r.kind = 1;
+                r.y0 = m.y0;
+                r.h = u8(m.h);
+                r.n = u8(m.spans.size());
+                r.row1 = u8(m.h == 2 ? m.row[1] : m.spans.size());
+                std::copy(m.spans.begin(), m.spans.end(), r.sp);
+            } else if (c.kind == PCmd::PathFill && tmp.pts.size() >= 4096) {
+                r.kind = 5;
+                r.a = u32(b.fpolys.size());
+                b.fpolys.push_back(std::move(tmp));
+                tmp = Polys{};
+            } else if (c.kind == PCmd::PathFill) {
+                r.kind = 2;
+                r.a = u32(b.fpts.size());
+                r.np = u32(tmp.pts.size());
+                r.s0 = u32(b.fstarts.size());
+                r.ns = u32(tmp.starts.size());
+                r.bbox = tmp.bbox;
+                b.fpts.insert(b.fpts.end(), tmp.pts.begin(), tmp.pts.end());
+                b.fstarts.insert(b.fstarts.end(), tmp.starts.begin(), tmp.starts.end());
+            } else {
+                r.kind = 3;
+            }
+        }
+    }
+    const bool no_prep_ = getenv("PARROCHA_NOPREP") != nullptr;
+    const bool no_text_defer_ = getenv("PARROCHA_NOTEXTDEFER") != nullptr;
+    void replay(PBatch &b, Polys &tmp, Path &tpath, SpanMask &sm) {
+        if (b.ready.valid()) b.ready.wait();
+        const bool prepared = b.prep.size() == b.cmds.size();
+        for (size_t ci = 0; ci < b.cmds.size(); ci++) {
+            const PCmd &c = b.cmds[ci];
+            if (prepared && (c.kind == PCmd::Fill || c.kind == PCmd::PathFill)) {
+                paint_prepared(b, c, b.prep[ci], tmp, sm);
+                continue;
+            }
             switch (c.kind) {
             case PCmd::Fill:
                 tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
@@ -1214,6 +1405,24 @@ public:
                 }
                 break;
             case PCmd::Fn: b.fns[c.a](); break;
+            case PCmd::GStr: {
+                u32 a = 0, n = 0;
+                if (prepared) a = b.prep[ci].a, n = b.prep[ci].np;
+                else {
+                    a = u32(b.gd2.size());
+                    for (u32 k = 0; k < c.n; k++) {
+                        const GStrRec &g = b.gstr[c.a + k];
+                        expand_gstr(g, b.chars.data() + g.s, cv_.w, cv_.h, b.gd2);
+                    }
+                    n = u32(b.gd2.size()) - a;
+                }
+                const SpanMask *clip = b.clips[c.clip].get();
+                for (u32 k = 0; k < n; k++) {
+                    const GDustRec &r = b.gd2[a + k];
+                    dust_cover(cv_, clip, r.x0, r.y0, r.b, r.inv, c.col, c.alpha);
+                }
+                break;
+            }
             }
         }
     }
@@ -1224,6 +1433,7 @@ public:
         P->th = std::thread([this, P] {
             Polys tmp;
             Path tpath;
+            SpanMask sm;
             for (;;) {
                 std::unique_ptr<PBatch> b;
                 {
@@ -1235,7 +1445,7 @@ public:
                     P->busy = true;
                 }
                 P->cv.notify_all();
-                replay(*b, tmp, tpath);
+                replay(*b, tmp, tpath, sm);
                 b->clear();
                 {
                     std::lock_guard<std::mutex> lk(P->mu);
@@ -3173,11 +3383,19 @@ private:
     // The plain (normal blend) part of paint_polys; runs on the painter thread when painting is deferred, so it
     // reads no graphics state (the clip comes as an argument).
     void paint_polys_at(const Polys &p, Rule rule, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
-        // Sub-pixel shapes (whole bbox inside one pixel): coverage is the enclosed area, no scan conversion.
-        // Exact for one simple polygon; for several overlapping pieces (stroke quads) the summed area, capped at
-        // one, slightly overestimates the union (LOD, abismo's ~1 px octagons and hairline cells).
-        // Generalised to bboxes spanning up to 2×2 pixels: each subpath is clipped to each cell
-        // (Sutherland–Hodgman) and its area taken there; per cell the subpath areas add up, capped at 1.
+        if (small_cover(p, small_m_)) {
+            if (!small_m_.spans.empty()) cv_.paint(small_m_, col, alpha, clip.get());
+            return;
+        }
+        paint_polys_rest(p, rule, col, alpha, clip);
+    }
+    // Sub-pixel shapes (whole bbox inside one pixel): coverage is the enclosed area, no scan conversion.
+    // Exact for one simple polygon; for several overlapping pieces (stroke quads) the summed area, capped at
+    // one, slightly overestimates the union (LOD, abismo's ~1 px octagons and hairline cells).
+    // Generalised to bboxes spanning up to 2×2 pixels: each subpath is clipped to each cell
+    // (Sutherland–Hodgman) and its area taken there; per cell the subpath areas add up, capped at 1.
+    // True when p takes this path; m is then its coverage (possibly no spans). Reads no interpreter state.
+    bool small_cover(const Polys &p, SpanMask &m) const {
         if (!p.pts.empty() && p.bbox.x0 >= 0 && p.bbox.y0 >= 0 && p.bbox.x1 <= cv_.w && p.bbox.y1 <= cv_.h &&
             !small_off_) {
             double fx = std::floor(p.bbox.x0), fy = std::floor(p.bbox.y0);
@@ -3236,7 +3454,6 @@ private:
                         }
                 }
                 if (nx) {
-                    SpanMask &m = small_m_;
                     m.y0 = int(fy);
                     m.h = ny;
                     m.row.clear();
@@ -3249,11 +3466,13 @@ private:
                         }
                     }
                     m.row.push_back(u32(m.spans.size()));
-                    if (!m.spans.empty()) cv_.paint(m, col, alpha, clip.get());
-                    return;
+                    return true;
                 }
             }
         }
+        return false;
+    }
+    void paint_polys_rest(const Polys &p, Rule rule, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
         if (rect_mask(p, small_m_)) {
             if (op_prof_) rect_hits_++;
             // A rectangle continuing a run of its colour goes with the run (abutting edges join without a seam).
@@ -3428,6 +3647,13 @@ private:
             alpha *= float(on / total);
             dashing = false;
         }
+        // A big hairline path (an abismo level: a million cell outlines) is flattened and deposited on a job
+        // thread while the interpreter goes on; the painter paints its mask at this point of the display list.
+        if (w * ex < 0.25 && !g().stroke_pattern && !no_hair_ && painter_ && !no_hair_async_ &&
+            path_.pts.size() >= 4096 && size_t(cv_.w) * size_t(cv_.h) <= (size_t(16) << 20)) {
+            hairline_async(m, w, ex, dashing ? float(0) : alpha, dashing, dash, total);
+            return;
+        }
         u64 c0 = cycles();
         Polys user;
         std::vector<bool> closed;
@@ -3471,22 +3697,83 @@ private:
     const bool no_hair_ = getenv("PARROCHA_NOHAIR") != nullptr;
     void hairline_area(const Polys &user, const std::vector<bool> &closed, const Mat &m, double w, float alpha,
                        bool dashing, const std::vector<double> &dash, double total, const StrokeStyle &ss) {
-        if (dashing) {  // dashed thin strokes: the dash duty cycle as alpha (dash LOD at this scale)
-            double on = 0;
-            for (size_t i = 0; i < dash.size(); i++) if (i % 2 == 0) on += dash[i];
-            if (dash.size() % 2 == 1) on = total / 2;
-            alpha = g().sa * float(total > 0 ? on / total : 1);
-        }
         (void)ss;
-        const int W = cv_.w, H = cv_.h;
-        if (hair_acc_.size() != size_t(W) * size_t(H)) hair_acc_.assign(size_t(W) * size_t(H), 0.f);
-        hair_touch_.clear();
+        alpha = hair_alpha(alpha, dashing, dash, total);
+        std::optional<SpanMask> mk = hair_mask(user, closed, m, w, cv_.w, cv_.h, hair_acc_, hair_touch_);
+        if (!mk) return;
+        if (painter_) {
+            std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
+            defer([this, mk = std::move(*mk), c, alpha, clip = g().clip] { cv_.paint(mk, c.data(), alpha, clip.get()); });
+        } else {
+            cv_.paint(*mk, g().stroke, alpha, g().clip.get());
+        }
+    }
+    // Dashed thin strokes: the dash duty cycle as alpha (dash LOD at this scale).
+    float hair_alpha(float alpha, bool dashing, const std::vector<double> &dash, double total) {
+        if (!dashing) return alpha;
+        double on = 0;
+        for (size_t i = 0; i < dash.size(); i++) if (i % 2 == 0) on += dash[i];
+        if (dash.size() % 2 == 1) on = total / 2;
+        return g().sa * float(total > 0 ? on / total : 1);
+    }
+    // The hairline coverage of a flattened path: each segment's ink area spread over the pixels it crosses, capped
+    // at 1 per pixel (acc: W·H zeros, left zeroed; touch: scratch). Nothing when no pixel is touched.
+    static std::optional<SpanMask> hair_mask(const Polys &user, const std::vector<bool> &closed, const Mat &m, double w,
+                                             int W, int H, std::vector<float> &acc, std::vector<u32> &touch) {
+        auto segs = [&](auto &&dep) {
+            for (size_t i = 0; i < user.subpaths(); i++) {
+                auto sp = user.sub(i);
+                for (size_t q = 0; q + 1 < sp.size(); q++) dep(sp[q], sp[q + 1]);
+                if (closed[i] && sp.size() > 2) dep(sp.back(), sp.front());
+            }
+        };
+        return hair_mask_g(segs, user.pts.size(), m, w, W, H, acc, touch);
+    }
+    // The same for a path, flattened on the fly (each band walks it; nothing is stored): the segments
+    // hair_mask(flatten(p, identity, tol)) would see, in the same order.
+    static std::optional<SpanMask> hair_mask_path(const Path &p, double tol, const Mat &m, double w, int W, int H,
+                                                  std::vector<float> &acc, std::vector<u32> &touch) {
+        auto segs = [&](auto &&dep) {
+            Pt first{}, prev{};
+            size_t cnt = 0;
+            bool cl = false, moved = false;
+            auto endsub = [&] {
+                if (cl && cnt > 2) dep(prev, first);
+            };
+            flatten_visit(
+                p, Mat{}, tol,
+                [&](Pt q) {
+                    if (moved) endsub();
+                    first = prev = q;
+                    cnt = 1;
+                    cl = false;
+                    moved = true;
+                },
+                [&](Pt q) {
+                    if (cnt == 0) { first = prev = q; cnt = 1; return; }
+                    dep(prev, q);
+                    prev = q;
+                    cnt++;
+                },
+                [&] {
+                    if (moved) cl = true;
+                });
+            if (moved) endsub();
+        };
+        return hair_mask_g(segs, p.pts.size(), m, w, W, H, acc, touch);
+    }
+    template <class Segs>
+    static std::optional<SpanMask> hair_mask_g(Segs &segs, size_t npts, const Mat &m, double w, int W, int H,
+                                               std::vector<float> &acc, std::vector<u32> &touch) {
+        if (acc.size() != size_t(W) * size_t(H)) acc.assign(size_t(W) * size_t(H), 0.f);
         const double det = std::fabs(m.det());
-        auto deposit = [&](Pt ua, Pt ub) {
+        auto deposit = [&](Pt ua, Pt ub, int ylo, int yhi, std::vector<u32> &touch) {
+            Pt a = m.apply(ua), b = m.apply(ub);
+            // Rows this segment can touch (one row of slack); a band skips the others.
+            if (std::floor(std::max(a.y, b.y)) + 1 < ylo || std::floor(std::min(a.y, b.y)) - 1 >= yhi) return;
             double ulen = std::hypot(ub.x - ua.x, ub.y - ua.y);
             if (!(ulen > 0)) return;
             double area = w * ulen * det;
-            Pt a = m.apply(ua), b = m.apply(ub);
             // Clip to the canvas (parametric), then walk the grid.
             double t0 = 0, t1 = 1, dx = b.x - a.x, dy = b.y - a.y;
             auto clipt = [&](double p, double q) {
@@ -3508,34 +3795,73 @@ private:
             for (int guard = 0; guard < 4 * (W + H) && t < t1; guard++) {
                 double tn = std::min({tmx, tmy, t1});
                 float add = float(area * (tn - t));
-                size_t idx = size_t(iy) * size_t(W) + size_t(ix);
-                if (hair_acc_[idx] == 0.f) hair_touch_.push_back(u32(idx));
-                hair_acc_[idx] += add;
+                if (iy >= ylo && iy < yhi) {
+                    size_t idx = size_t(iy) * size_t(W) + size_t(ix);
+                    if (acc[idx] == 0.f) touch.push_back(u32(idx));
+                    acc[idx] += add;
+                }
                 t = tn;
                 if (t >= t1) break;
                 if (tmx < tmy) { ix += sx; tmx += tdx; if (ix < 0 || ix >= W) break; }
                 else { iy += sy; tmy += tdy; if (iy < 0 || iy >= H) break; }
             }
         };
-        for (size_t i = 0; i < user.subpaths(); i++) {
-            auto sp = user.sub(i);
-            for (size_t k = 0; k + 1 < sp.size(); k++) deposit(sp[k], sp[k + 1]);
-            if (closed[i] && sp.size() > 2) deposit(sp.back(), sp.front());
-        }
-        if (hair_touch_.empty()) return;
-        std::sort(hair_touch_.begin(), hair_touch_.end());
+        // Big paths: row bands in parallel. Each band walks every segment in order but deposits only in its own
+        // rows, so every pixel adds the same terms in the same order as one pass would.
+        const int nb = npts >= (size_t(1) << 16) && H >= 64 ? int(std::clamp(cpu_count(), 1u, 16u)) : 1;
+        auto touches = std::vector<std::vector<u32>>(size_t(nb));
+        auto masks = std::vector<SpanMask>(size_t(nb));
+        std::vector<char> any(size_t(nb), 0);
+        auto band = [&](int k) {
+            const int ylo = int(i64(H) * k / nb), yhi = int(i64(H) * (k + 1) / nb);
+            std::vector<u32> &tc = nb == 1 ? touch : touches[size_t(k)];
+            tc.clear();
+            segs([&](Pt ua, Pt ub) { deposit(ua, ub, ylo, yhi, tc); });
+            if (tc.empty()) return;
+            any[size_t(k)] = 1;
+            masks[size_t(k)] = touch_mask(tc, acc, W);
+        };
+        if (nb == 1) band(0);
+        else Pool::get().parallel_for(nb, band);
+        // Stitch the bands (rows ascending): the mask one pass would build.
+        int first = -1, last = -1;
+        for (int k = 0; k < nb; k++) if (any[size_t(k)]) { if (first < 0) first = k; last = k; }
+        if (first < 0) return std::nullopt;
+        if (first == last) return std::move(masks[size_t(first)]);
         SpanMask mk;
-        mk.y0 = int(hair_touch_.front() / u32(W));
-        int ylast = int(hair_touch_.back() / u32(W));
+        mk.y0 = masks[size_t(first)].y0;
+        const int yend = masks[size_t(last)].y0 + masks[size_t(last)].h;
+        mk.h = yend - mk.y0;
+        mk.row.assign(size_t(mk.h) + 1, 0);
+        u32 base = 0;
+        int filled = mk.y0;
+        for (int k = first; k <= last; k++) {
+            if (!any[size_t(k)]) continue;
+            const SpanMask &bm = masks[size_t(k)];
+            for (int y = filled; y < bm.y0; y++) mk.row[size_t(y - mk.y0)] = base;
+            for (int y = bm.y0; y < bm.y0 + bm.h; y++) mk.row[size_t(y - mk.y0)] = base + bm.row[size_t(y - bm.y0)];
+            filled = bm.y0 + bm.h;
+            mk.spans.insert(mk.spans.end(), bm.spans.begin(), bm.spans.end());
+            base += u32(bm.spans.size());
+        }
+        mk.row[size_t(mk.h)] = base;
+        return mk;
+    }
+    // The mask of the touched pixels (their coverage capped at 1); zeroes them in acc.
+    static SpanMask touch_mask(std::vector<u32> &touch, std::vector<float> &acc, int W) {
+        std::sort(touch.begin(), touch.end());
+        SpanMask mk;
+        mk.y0 = int(touch.front() / u32(W));
+        int ylast = int(touch.back() / u32(W));
         mk.h = ylast - mk.y0 + 1;
         mk.row.assign(size_t(mk.h) + 1, 0);
         int cur = mk.y0;
         mk.row[0] = 0;
-        for (u32 idx : hair_touch_) {
+        for (u32 idx : touch) {
             int y = int(idx / u32(W)), x = int(idx % u32(W));
             while (cur < y) { cur++; mk.row[size_t(cur - mk.y0)] = u32(mk.spans.size()); }
-            float c = std::min(1.f, hair_acc_[idx]);
-            hair_acc_[idx] = 0.f;
+            float c = std::min(1.f, acc[idx]);
+            acc[idx] = 0.f;
             if (!(c > 0)) continue;
             if (!mk.spans.empty() && int(idx / u32(W)) == y && mk.spans.back().x1 == x && mk.spans.back().a == c &&
                 mk.row[size_t(y - mk.y0)] < mk.spans.size())
@@ -3543,12 +3869,85 @@ private:
             else mk.spans.push_back(Span{x, x + 1, c});
         }
         while (cur < ylast + 1) { cur++; mk.row[size_t(cur - mk.y0)] = u32(mk.spans.size()); }
-        if (painter_) {
-            std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
-            defer([this, mk = std::move(mk), c, alpha, clip = g().clip] { cv_.paint(mk, c.data(), alpha, clip.get()); });
-        } else {
-            cv_.paint(mk, g().stroke, alpha, g().clip.get());
+        return mk;
+    }
+    struct Jobs {
+        std::vector<std::thread> th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> q;
+        bool stop = false;
+        explicit Jobs(unsigned n) {
+            for (unsigned i = 0; i < n; i++)
+                th.emplace_back([this] {
+                    for (;;) {
+                        std::function<void()> f;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [&] { return stop || !q.empty(); });
+                            if (q.empty()) return;
+                            f = std::move(q.front());
+                            q.pop_front();
+                        }
+                        f();
+                    }
+                });
         }
+        void submit(std::function<void()> f) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                q.push_back(std::move(f));
+            }
+            cv.notify_one();
+        }
+        ~Jobs() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_all();
+            for (auto &t : th) t.join();
+        }
+    };
+    std::unique_ptr<Jobs> jobs_;
+    Jobs &jobs() {
+        if (!jobs_) jobs_ = std::make_unique<Jobs>(std::clamp(cpu_count() / 3, 2u, 4u));
+        return *jobs_;
+    }
+    const bool no_hair_async_ = getenv("PARROCHA_NOHAIRASYNC") != nullptr;
+    void hairline_async(const Mat &m, double w, double ex, float alpha, bool dashing, const std::vector<double> &dash, double total) {
+        alpha = hair_alpha(alpha, dashing, dash, total);
+        Path p;
+        if (pending_clip_ >= 0) p = path_;  // the clip still needs it
+        else {
+            p = std::move(path_);
+            path_.clear();
+        }
+        const double tl = tol() / ex;
+        const int W = cv_.w, H = cv_.h;
+        auto task = std::make_shared<std::packaged_task<std::optional<SpanMask>()>>([p = std::move(p), m, w, tl, W, H] {
+            Polys user;
+            std::vector<bool> closed;
+            static const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+            const double t0 = tr ? now() : 0;
+            thread_local std::vector<float> acc;
+            thread_local std::vector<u32> touch;
+            std::optional<SpanMask> r;
+            if (p.pts.size() >= (size_t(1) << 16)) r = hair_mask_path(p, tl, m, w, W, H, acc, touch);
+            else {
+                flatten(p, Mat{}, tl, user, &closed);
+                r = hair_mask(user, closed, m, w, W, H, acc, touch);
+            }
+            if (tr) fprintf(stderr, "hair job: %zu path pts, %.4fs\n", p.pts.size(), now() - t0);
+            return r;
+        });
+        std::shared_future<std::optional<SpanMask>> fut = task->get_future().share();
+        jobs().submit([task] { (*task)(); });
+        std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
+        defer([this, fut, c, alpha, clip = g().clip] {
+            const std::optional<SpanMask> &mk = fut.get();
+            if (mk) cv_.paint(*mk, c.data(), alpha, clip.get());
+        });
     }
 
     void dash_polyline(Stroker &sk, std::span<const Pt> sp, bool closed, const StrokeStyle &ss,
@@ -3923,6 +4322,30 @@ private:
                 const Mat D0 = Mat{fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]}.then(trm0).then(M0);
                 const Pt o0 = dev0.apply({0, 0});
                 const double r = 2 * em + 2;
+                // With the painter, the glyph loop itself runs on a job thread (expand_gstr); here only what later
+                // operators see: the text matrix, and the font's dust cache (filled for the string's glyphs first,
+                // so the job only reads it). A pending text batch of another colour keeps the loop here (it must be
+                // flushed exactly when the first dust glyph paints).
+                const bool tb_other = tb_.active && !(tb_.alpha == G.fa && tb_.clip == G.clip && tb_.col[0] == G.fill[0] &&
+                                                      tb_.col[1] == G.fill[1] && tb_.col[2] == G.fill[2]);
+                if (painter_ && !tb_other && !no_text_defer_) {
+                    for (unsigned char ch : str) {
+                        if (!fe->dust_have[ch] && !fe->names[ch].empty()) {
+                            if (const GlyphPath *gp = fe->glyph_for(ch)) {
+                                const GlyphDust &gd = glyph_dust(gp);
+                                fe->dust_area[ch] = gd.area;
+                                fe->dust_cx[ch] = gd.cx;
+                                fe->dust_cy[ch] = gd.cy;
+                                fe->dust_have[ch] = true;
+                            }
+                        }
+                        double tx = (fe->widths[ch] * G.tfs + G.tc + (ch == 32 ? G.tw : 0)) * G.th;
+                        tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+                    }
+                    defer_gstr(GStrRec{D0, M0.a, M0.b, o0.x, o0.y, em, r, G.tfs, G.tc, G.tw, G.th, fe, 0, 0}, str, G.fill, G.fa, G.clip);
+                    path_ = std::move(saved);
+                    return;
+                }
                 double X = 0;
                 for (unsigned char ch : str) {
                     const double ox = o0.x + X * M0.a, oy = o0.y + X * M0.b;
