@@ -1,5 +1,6 @@
 #include "type4.hpp"
 
+#include <bit>
 #include <algorithm>
 #include <atomic>
 #if defined(__AVX2__)
@@ -1369,6 +1370,7 @@ void exec(const std::vector<Instr> &code, double *R, int n, i32 *RI = nullptr) {
 }  // namespace
 
 static std::atomic<u64> g_lanes{0}, g_cycles{0}, g_units{0}, g_batches{0}, g_lane_units{0};
+static std::atomic<u64> g_lam_hist[5], g_det_pos{0}, g_det_r{0};
 static std::atomic<u64> g_li_pre{0}, g_li_then{0}, g_li_else{0}, g_li_straight{0}, g_gathers{0};
 static void report_stats() {
     fprintf(stderr, "type4 lane-instrs: pre %llu, then %llu, else %llu, straight %llu; gathers %llu\n", (unsigned long long)g_li_pre.load(),
@@ -1573,7 +1575,8 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
             for (size_t o = 0; o < pr.out_then.size(); o++) {
                 const double *t = R + size_t(pr.out_then[o]) * L, *e = R + size_t(pr.out_else[o]) * L;
                 double *d = nxt + o * L;
-                for (int i = 0; i < n; i++) d[i] = c[i] != 0 ? t[i] : e[i];
+                // Both sides are valid arrays: load both and blend (a conditional load becomes vmaskmovpd).
+                for (int i = 0; i < n; i++) { const double tv = t[i], evl = e[i]; d[i] = c[i] != 0 ? tv : evl; }
             }
         }
         std::swap(cur, nxt);
@@ -1583,19 +1586,60 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
         lane_units += u64(n);
         if (!brent || pos >= run_end || (pos - run_start) % q != 0) continue;
         // Brent per lane on the non-counter slots, sampled at period boundaries, bit for bit.
+        // Vector passes: eq flags over the non-counter slots and lam++ for every lane (lam of inactive lanes is
+        // never read again); then only lanes that matched or reached their power of two get scalar work.
         const size_t D = pr.din;
-        for (int i = 0; i < n; i++) {
-            if (s.frozen[size_t(i)] || s.left[size_t(i)] >= 0) continue;
-            bool eq = true;
-            for (size_t k = 0; k < D && eq; k++) {
+        static const bool scalar_brent = getenv("PARROCHA_SCALARBRENT") != nullptr;
+        if (s.need.size() < L + 8) s.need.assign(L + 8, 0);
+        u8 *need = s.need.data();
+        u32 *lamv = s.lam.data(), *pwv = s.power.data();
+        if (!scalar_brent) {
+            // Restrict-qualified locals: through a plain u8* every store may alias the bounds and the inputs, and
+            // the loops stay scalar.
+            const int nl = n;
+            u8 *__restrict nd = need;
+            for (int i = 0; i < nl; i++) nd[i] = 1;
+            for (size_t k = 0; k < D; k++) {
                 if (counters >> k & 1) continue;
-                u64 a, b;
-                std::memcpy(&a, &cur[k * L + size_t(i)], 8);
-                std::memcpy(&b, &s.tort[k * L + size_t(i)], 8);
-                eq = a == b;
+                const u64 *__restrict cv = reinterpret_cast<const u64 *>(cur + k * L);
+                const u64 *__restrict tv = reinterpret_cast<const u64 *>(s.tort.data() + k * L);
+                for (int i = 0; i < nl; i++) nd[i] &= u8(cv[i] == tv[i]);
             }
-            u32 &lam = s.lam[size_t(i)], &pw = s.power[size_t(i)];
-            lam++;
+            const u8 *__restrict fz = s.frozen.data();
+            const i64 *__restrict lf = s.left.data();
+            u32 *__restrict lv = lamv;
+            const u32 *__restrict pv = pwv;
+            for (int i = 0; i < nl; i++) {
+                u32 l1 = lv[i] + 1;
+                lv[i] = l1;
+                u8 act = u8(fz[i] == 0) & u8(lf[i] < 0);
+                nd[i] = u8((nd[i] | u8(u8(l1 == pv[i]) << 1)) & u8(-act));
+            }
+            for (int i = nl; i < nl + 8; i++) nd[i] = 0;
+        }
+        for (int i = 0; i < n; i++) {
+            bool eq;
+            if (!scalar_brent) {
+                if ((i & 7) == 0) {  // skip 8 lanes with nothing to do at once
+                    u64 w;
+                    std::memcpy(&w, need + i, 8);
+                    if (!w) { i += 7; continue; }
+                }
+                if (!need[i]) continue;
+                eq = need[i] & 1;
+            } else {
+                if (s.frozen[size_t(i)] || s.left[size_t(i)] >= 0) continue;
+                eq = true;
+                for (size_t k = 0; k < D && eq; k++) {
+                    if (counters >> k & 1) continue;
+                    u64 a, b;
+                    std::memcpy(&a, &cur[k * L + size_t(i)], 8);
+                    std::memcpy(&b, &s.tort[k * L + size_t(i)], 8);
+                    eq = a == b;
+                }
+                lamv[i]++;
+            }
+            u32 &lam = lamv[i], &pw = pwv[i];
             if (eq) {
                 // Period lam (in periods of q units). With Rp periods left, after r = Rp mod lam more periods the
                 // state equals the run's final state; counters gain m·delta (delta: change over one cycle).
@@ -1605,6 +1649,11 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
                     if (counters >> k & 1) s.tort[k * L + size_t(i)] = cur[k * L + size_t(i)] - s.tort[k * L + size_t(i)];
                 s.mult[size_t(i)] = double(m);
                 s.cycles_found++;
+                if (stats_on) {
+                    g_lam_hist[lam == 1 ? 0 : lam == 2 ? 1 : lam <= 4 ? 2 : lam <= 16 ? 3 : 4]++;
+                    g_det_pos += pos - run_start;
+                    g_det_r += r * q;
+                }
                 s.left[size_t(i)] = i64(pos + r * q);
                 next_freeze = std::min(next_freeze, s.left[size_t(i)]);
             } else if (lam == pw) {
@@ -1615,6 +1664,13 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
         }
         freeze_due();
         compact();
+    }
+    if (stats_on) {
+        static bool reg = [] { atexit([] { fprintf(stderr, "type4 brent: lam 1:%llu 2:%llu 3-4:%llu 5-16:%llu >16:%llu; mean detect pos %.1f units, mean extra %.1f units\n",
+            (unsigned long long)g_lam_hist[0], (unsigned long long)g_lam_hist[1], (unsigned long long)g_lam_hist[2], (unsigned long long)g_lam_hist[3], (unsigned long long)g_lam_hist[4],
+            double(g_det_pos) / double(std::max<u64>(1, g_lam_hist[0] + g_lam_hist[1] + g_lam_hist[2] + g_lam_hist[3] + g_lam_hist[4])),
+            double(g_det_r) / double(std::max<u64>(1, g_lam_hist[0] + g_lam_hist[1] + g_lam_hist[2] + g_lam_hist[3] + g_lam_hist[4]))); }); return true; }();
+        (void)reg;
     }
     g_batches++;
     g_lanes += u64(n_total);

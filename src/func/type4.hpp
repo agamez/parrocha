@@ -30,6 +30,7 @@ public:
         std::vector<i64> left;      // units still to run after a detected cycle (-1: none)
         std::vector<double> mult;   // whole cycles skipped
         std::vector<u8> frozen;
+        std::vector<u8> need;       // per lane: Brent has work this unit (scratch)
         std::vector<u32> perm;      // batch position → input lane
         std::vector<double> regs2;  // register file for the gathered true lanes of a sparse branch (consts preloaded)
         std::vector<u32> idx;       // their batch positions
