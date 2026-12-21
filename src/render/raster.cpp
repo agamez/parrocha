@@ -477,6 +477,15 @@ Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)
 
 Canvas::~Canvas() {
     for (auto &t : prefault_) t.join();
+    // Unmapping a large, populated canvas costs milliseconds (pergamino at 4000 px: ~5 ms): hand it to a
+    // background thread so the page is returned without waiting.
+    static const bool sync_free = getenv("PARROCHA_SYNCFREE") != nullptr;
+    if (!sync_free && rgb.capacity() * sizeof(float) >= (size_t(32) << 20)) {
+        std::thread([a = std::move(rgb), b = std::move(alpha)]() mutable {
+            a = {};
+            b = {};
+        }).detach();
+    }
 }
 
 void Canvas::materialize(int y, i32 a, i32 b) {
@@ -882,21 +891,26 @@ void Canvas::to_rgb8(std::vector<u8, NoInit<u8>> &out) {
     // parallel when the canvas is large.
     out.resize(rgb.size());
     auto cv8 = [](float v) { return u8(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f); };
+    // dst[i] = cv8(src[i]) for i < n (the compiler vectorises it; the conversion is bound by page faults).
+    auto conv = [&](const float *src, u8 *dst, size_t n) {
+        for (size_t i = 0; i < n; i++) dst[i] = cv8(src[i]);
+    };
     auto row = [&](int y) {
         Deferred &d = def_[size_t(y)];
         const float *src = rgb.data() + size_t(y) * size_t(w) * 3;
         u8 *dst = out.data() + size_t(y) * size_t(w) * 3;
         i32 a = d.x1 > d.x0 ? d.x0 : w, b = d.x1 > d.x0 ? d.x1 : w;
-        for (size_t i = 0; i < size_t(a) * 3; i++) dst[i] = cv8(src[i]);
+        conv(src, dst, size_t(a) * 3);
         if (b > a) {
             u8 c0 = cv8(d.c[0]), c1 = cv8(d.c[1]), c2 = cv8(d.c[2]);
-            for (i32 x = a; x < b; x++) {
+            if (c0 == c1 && c1 == c2) std::memset(dst + size_t(a) * 3, c0, size_t(b - a) * 3);  // grey (white pages)
+            else for (i32 x = a; x < b; x++) {
                 dst[size_t(x) * 3] = c0;
                 dst[size_t(x) * 3 + 1] = c1;
                 dst[size_t(x) * 3 + 2] = c2;
             }
         }
-        for (size_t i = size_t(b) * 3; i < size_t(w) * 3; i++) dst[i] = cv8(src[i]);
+        conv(src + size_t(b) * 3, dst + size_t(b) * 3, size_t(w - b) * 3);
     };
     size_t px = size_t(w) * size_t(h);
     int nt = int(std::max(1u, std::min({16u, cpu_count(), unsigned(px / 65536 + 1), unsigned(std::max(1, h))})));
