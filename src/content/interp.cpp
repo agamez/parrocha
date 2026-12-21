@@ -523,7 +523,9 @@ struct NestedClips {
     int NB;
     std::vector<int> bnd;       // band k covers sample rows [bnd[k], bnd[k+1]) (whole pixel rows)
     std::vector<int> blo, bhi;  // per band: live sample rows [lo, hi)
-    std::atomic<bool> bad{false};
+    // Its own cache line: bands read it on every event while the interpreter keeps writing the fields around it.
+    alignas(64) std::atomic<bool> bad{false};
+    char bad_pad_[63] = {};
     std::vector<u16> row_band;  // band of each pixel row
     Rect bound;  // superset of the live samples (device pixels): canvas ∩ clip boxes grown by half a sample
 
@@ -776,17 +778,21 @@ struct NestedClips {
             float c[3] = {col_start[0], col_start[1], col_start[2]};
             std::vector<double> xs;
             std::vector<u8> nx;
-            int &lo = blo[size_t(k)], &hi = bhi[size_t(k)];
+            // Band-local bounds (written back at the end): blo/bhi of neighbouring bands share cache lines, and
+            // every event updates them.
+            int lo = blo[size_t(k)], hi = bhi[size_t(k)];
             const int base = band_r0(k), cnt = band_r0(k + 1) - base;
             std::vector<i32> la(a.begin() + base, a.begin() + base + cnt), lb(b.begin() + base, b.begin() + base + cnt);
             const Edge *ed = bed[size_t(k)].data();
             const u32 *of = boff[size_t(k)].data();
             for (size_t j = 0; j < L; j++) {
-                if (bad || lo >= hi) break;  // a dead band stays dead (clips only remove samples)
+                if (lo >= hi || bad.load(std::memory_order_relaxed)) break;  // a dead band stays dead (clips only remove samples)
                 const EvC &e = evc[j];
                 if (e.is_col) { std::copy(e.c, e.c + 3, c); continue; }
                 clip_band(e.y0, e.y1, ed + of[j], ed + of[j + 1], lo, hi, c, xs, nx, la.data(), lb.data(), base);
             }
+            blo[size_t(k)] = lo;
+            bhi[size_t(k)] = hi;
             std::copy(la.begin(), la.end(), a.begin() + base);
             std::copy(lb.begin(), lb.end(), b.begin() + base);
         };
