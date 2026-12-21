@@ -792,8 +792,11 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
     constexpr size_t WIN = 32768;
     // Compressed bytes per zone: about 4 zones per thread, between 1 and 2 MiB. A parked zone holds its output as
     // u16 (~5x its input on images), and up to 2 x threads zones are live: 2 MiB keeps that near 400 MB on 20
-    // threads (4 MiB: ~750 MB) at the same speed.
-    const size_t zmax = getenv("PARROCHA_ZONE_KB") ? size_t(std::max(256, atoi(getenv("PARROCHA_ZONE_KB")))) << 10 : zone_max ? std::max(zone_max, size_t(256) << 10) : size_t(2) << 20;
+    // threads (4 MiB: ~750 MB) at the same speed. With fewer threads the same live memory allows bigger zones,
+    // and they are faster there (fewer zone starts to probe and resolve; 4 threads of an Apple M4: 2 MiB zones
+    // 3.51 s on a 2.6 GB stream, 8 MiB 3.11 s): the cap is 40 MiB split across the threads, at least 2 MiB.
+    const size_t zdef = std::max(size_t(2) << 20, (size_t(40) << 20) / std::max(1u, nthreads)) & ~((size_t(64) << 10) - 1);
+    const size_t zmax = getenv("PARROCHA_ZONE_KB") ? size_t(std::max(256, atoi(getenv("PARROCHA_ZONE_KB")))) << 10 : zone_max ? std::max(zone_max, size_t(256) << 10) : zdef;
     const size_t ZONE = std::clamp(in.n / (size_t(std::max(1u, nthreads)) * 4), std::min(size_t(1) << 20, zmax), zmax);
     const size_t NZ = in.n / ZONE;
     if (NZ < 2 || nthreads < 2) return false;
