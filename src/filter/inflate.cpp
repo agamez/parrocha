@@ -983,7 +983,13 @@ struct Dec16 {
         if (d >= 8) {
             for (u32 i = 0; i < len; i += 8) std::memcpy(o + i, src + i, 16);
         } else {
-            for (u32 i = 0; i < len; i++) o[i] = src[i];
+            // Overlapping: 8 elements one by one, unrolled (writing past len is allowed, op + 300 <= cap), then
+            // 16-byte copies from a whole number of periods back (at least 8 elements).
+            for (int i = 0; i < 8; i++) o[i] = src[i];
+            if (len > 8) {
+                const u32 p = d * ((8 + d - 1) / d);
+                for (u32 i = 8; i < len; i += 8) std::memcpy(o + i, o + i - p, 16);
+            }
         }
         h.op += len;
         return true;
