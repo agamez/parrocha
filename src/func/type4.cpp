@@ -1285,17 +1285,17 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
     const i16 P = i16(C.p), QI = C.qinv, V = C.V, RND = i16(1 << (C.sh - 1));
     const int sh = C.sh;
     for (int b0 = 0; b0 < n; b0 += M) {
-        const int m = std::min(M, n - b0);
+        const int m = std::min(M, n - b0), mv = (m + 15) & ~15;  // lanes present, rounded to whole vectors
         for (size_t r = 0; r < NR; r++) {
             i16 *g = reg[r];
-            if (!C.in[r]) { std::fill_n(g, M, i16(0)); continue; }
+            if (!C.in[r]) { std::fill_n(g, mv, i16(0)); continue; }
             const i32 *src = RI + size_t(C.regs[r]) * L + off + b0;
             for (int i = 0; i < m; i++) {
                 i64 v = ((i64(src[i]) % p) + p) % p * C.r_mod % p;
                 if (v > p / 2) v -= p;
                 g[i] = i16(v);
             }
-            for (int i = m; i < M; i++) g[i] = 0;
+            for (int i = m; i < mv; i++) g[i] = 0;
         }
         for (const ModChain::Step &st : C.steps) {
             const i16 *A = reg[st.a], *B = reg[st.b], *Cc = reg[st.c];
@@ -1304,7 +1304,7 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
 #if PARROCHA_AVX2
             const __m256i vP = _mm256_set1_epi16(P), vQ = _mm256_set1_epi16(QI), vV = _mm256_set1_epi16(V),
                           vK = _mm256_set1_epi16(K), vR = _mm256_set1_epi16(RND);
-            for (int i = 0; i < M; i += 16) {
+            for (int i = 0; i < mv; i += 16) {
                 const __m256i a = _mm256_load_si256((const __m256i *)(A + i)), b = _mm256_load_si256((const __m256i *)(B + i));
                 const __m256i lo = _mm256_mullo_epi16(a, b), hi = _mm256_mulhi_epi16(a, b);
                 const __m256i hm = _mm256_mulhi_epi16(_mm256_mullo_epi16(lo, vQ), vP);
@@ -1314,7 +1314,7 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
             }
 #else
             PARROCHA_LANES_INDEPENDENT
-            for (int i = 0; i < M; i++) {
+            for (int i = 0; i < mv; i++) {
                 const i32 t = i32(A[i]) * i32(B[i]);
                 const i16 lo = i16(t), hi = i16(t >> 16);
                 const i16 mq = i16(i32(lo) * i32(QI));
