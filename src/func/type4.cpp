@@ -6,6 +6,9 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #define PARROCHA_AVX2 1
+#elif defined(__ARM_NEON) && !defined(PARROCHA_NO_NEON)
+#include <arm_neon.h>
+#define PARROCHA_NEON 1
 #endif
 #include <cmath>
 #include <limits>
@@ -1282,7 +1285,7 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
     const size_t NR = C.regs.size();
     alignas(64) i16 reg[32][M];
     const i64 p = C.p;
-    const i16 P = i16(C.p), QI = C.qinv, V = C.V, RND = i16(1 << (C.sh - 1));
+    [[maybe_unused]] const i16 P = i16(C.p), QI = C.qinv, V = C.V, RND = i16(1 << (C.sh - 1));
     const int sh = C.sh;
     for (int b0 = 0; b0 < n; b0 += M) {
         const int m = std::min(M, n - b0), mv = (m + 15) & ~15;  // lanes present, rounded to whole vectors
@@ -1314,6 +1317,42 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
                     const __m256i q = SH >= 0 ? _mm256_srai_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), SH < 0 ? 0 : SH)
                                               : _mm256_sra_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), _mm_cvtsi32_si128(sh));
                     _mm256_store_si256((__m256i *)(D + i), _mm256_sub_epi16(sv, _mm256_mullo_epi16(q, vP)));
+                }
+            };
+            switch (sh) {
+            case 1: kern.template operator()<1>(); break;
+            case 2: kern.template operator()<2>(); break;
+            case 3: kern.template operator()<3>(); break;
+            case 4: kern.template operator()<4>(); break;
+            case 5: kern.template operator()<5>(); break;
+            case 6: kern.template operator()<6>(); break;
+            case 7: kern.template operator()<7>(); break;
+            case 8: kern.template operator()<8>(); break;
+            case 9: kern.template operator()<9>(); break;
+            case 10: kern.template operator()<10>(); break;
+            case 11: kern.template operator()<11>(); break;
+            case 12: kern.template operator()<12>(); break;
+            case 13: kern.template operator()<13>(); break;
+            case 14: kern.template operator()<14>(); break;
+            default: kern.template operator()<-1>(); break;
+            }
+#elif PARROCHA_NEON
+            // The scalar loop below with 8 int16 lanes per vector (clang widens it to 4 int32 lanes). mulhi as
+            // smull/smull2 + uzp2; (h + RND) >> sh, computed in int by the scalar code, is the rounding shift srshr.
+            const int16x8_t vP = vdupq_n_s16(P), vQ = vdupq_n_s16(QI), vV = vdupq_n_s16(V), vK = vdupq_n_s16(K);
+            auto mulhi = [](int16x8_t a, int16x8_t b) {
+                return vuzp2q_s16(vreinterpretq_s16_s32(vmull_s16(vget_low_s16(a), vget_low_s16(b))),
+                                  vreinterpretq_s16_s32(vmull_high_s16(a, b)));
+            };
+            auto kern = [&]<int SH>() {
+                for (int i = 0; i < mv; i += 8) {
+                    const int16x8_t a = vld1q_s16(A + i), b = vld1q_s16(B + i);
+                    const int16x8_t lo = vmulq_s16(a, b), hi = mulhi(a, b);
+                    const int16x8_t hm = mulhi(vmulq_s16(lo, vQ), vP);
+                    const int16x8_t sv = vaddq_s16(vsubq_s16(hi, hm), vaddq_s16(vK, vld1q_s16(Cc + i)));
+                    const int16x8_t h = mulhi(sv, vV);
+                    const int16x8_t q = SH > 0 ? vrshrq_n_s16(h, SH > 0 ? SH : 1) : vrshlq_s16(h, vdupq_n_s16(i16(-sh)));
+                    vst1q_s16(D + i, vmlsq_s16(sv, q, vP));
                 }
             };
             switch (sh) {
