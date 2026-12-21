@@ -90,6 +90,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
   Forms and patterns too small to see are drawn once per size and reused.
+- **Memory**: on glibc the command-line tool keeps freed blocks in the heap (mmap threshold 32 MiB, trim
+  threshold 1 GiB), so the canvases, textures and masks of one page reuse each other's pages instead of
+  faulting fresh ones in (`PARROCHA_MALLOC_DEFAULT=1` keeps glibc's defaults). Peak memory can be a little
+  higher; pages with many nested groups render up to a fifth faster.
 
 ## Level of detail
 

@@ -3,6 +3,9 @@
 // One JSON line per step on stdout; each page written to PREFIX_pN.ppm (not timed).
 #include <cstdio>
 #include <cstdlib>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <string>
 
 #include "api/render.hpp"
@@ -36,6 +39,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s FILE SIDE_PX PREFIX PAGE [PAGE...]\n", argv[0]);
         return 2;
     }
+#if defined(__GLIBC__)
+    // Freed canvases, textures and masks stay in the heap for the next one: glibc would otherwise unmap every
+    // block over its (dynamic) mmap threshold on free and fault its pages in again on the next allocation.
+    if (!getenv("PARROCHA_MALLOC_DEFAULT")) {
+        mallopt(M_MMAP_THRESHOLD, 32 << 20);
+        mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    }
+#endif
     tune_thread();
     const char *path = argv[1], *prefix = argv[3];
     int side = atoi(argv[2]);
