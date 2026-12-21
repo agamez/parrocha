@@ -910,6 +910,9 @@ struct PatternCtx {
     struct FormTex { int S; std::vector<float, Canvas::NoInit<float>> rgba; };       // premultiplied, S×S, row 0 at the BBox top
     std::unordered_map<u64, std::shared_ptr<FormTex>> form_tex;
     std::unordered_set<u64> active;  // patterns being rendered (cycle guard)
+    // Rectangle-set conversions (samp_compile) by the exact bytes of the path (points, subpath starts, rule):
+    // the same stroked shape recurs across pattern cells. Empty optional: not a rectangle set.
+    std::unordered_map<std::string, std::optional<std::vector<Rect>>> rectsets;
     // Rasterised mesh shadings (colour per pixel and which pixels it sets), keyed by the stream's bytes in the
     // file, the device matrix and the raster size: a mesh drawn again (say, as its own soft mask) is not decoded
     // twice. At most two kept.
@@ -949,6 +952,9 @@ struct PatternCtx {
 
 // Winding test of one point against flattened subpaths (each implicitly closed). `sub_bb`, when given, holds
 // each subpath's bounding box: subpaths whose box misses the point are skipped (they add no winding).
+// Level of detail of the pattern sampler (see Interp::samp_lod), read once at start-up.
+static const double g_samp_lod = getenv("PARROCHA_SAMPLOD") ? atof(getenv("PARROCHA_SAMPLOD")) : 1.0 / 0.6;
+
 static bool poly_inside(const Polys &p, double x, double y, bool eo, const std::vector<Rect> *sub_bb = nullptr) {
     int wn = 0;
     for (size_t s = 0; s < p.starts.size(); s++) {
@@ -1638,7 +1644,21 @@ private:
             // A union whose boundary runs along its vertex coordinates (a stroked rectangle: segment quads plus
             // join triangles filling the square corners) is turned into rectangles: every cell of the grid of
             // those coordinates must be wholly in or out (centre and four inset corners agree), else keep it.
+            std::string rs_key;
             if (so.p.subpaths() > 1 && so.p.pts.size() <= 256) {
+                rs_key.assign(reinterpret_cast<const char *>(so.p.pts.data()), so.p.pts.size() * sizeof(Pt));
+                rs_key.append(reinterpret_cast<const char *>(so.p.starts.data()), so.p.starts.size() * sizeof(so.p.starts[0]));
+                rs_key.push_back(char(so.eo));
+                if (auto it = pc_->rectsets.find(rs_key); it != pc_->rectsets.end()) {
+                    if (it->second) {
+                        so.rectset = true;
+                        so.rects = *it->second;
+                    }
+                    rs_key.clear();  // done
+                }
+            }
+            if (!rs_key.empty()) {
+                pc_->rectsets[rs_key] = std::nullopt;
                 std::vector<double> gx, gy;
                 for (const Pt &q : so.p.pts) { gx.push_back(q.x); gy.push_back(q.y); }
                 std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
@@ -1670,6 +1690,7 @@ private:
                     if (ok && rs.size() <= 64) {
                         so.rectset = true;
                         so.rects = std::move(rs);
+                        pc_->rectsets[rs_key] = so.rects;
                     }
                 }
             }
@@ -1696,10 +1717,7 @@ private:
     }
     // Below this many device pixels a nested cell is its mean colour (the threshold of referencia.py's babel,
     // 0.6 cells per pixel, as kret, BoquitaPDF, Quijote and PDFinitivo also use).
-    static double samp_lod() {
-        static const double v = getenv("PARROCHA_SAMPLOD") ? atof(getenv("PARROCHA_SAMPLOD")) : 1.0 / 0.6;
-        return v;
-    }
+    static double samp_lod() { return g_samp_lod; }
     // floor(a / s), bit for bit, through a multiply by is = 1/s: the two can only disagree when the quotient is
     // within rounding of an integer, and there the division is done.
     static double cell_floor(double a, double s, double is) {
@@ -1749,7 +1767,21 @@ private:
     // with no op above it touching the quad: then every sample in it has the same colour, returned in `out`
     // (the same value the 16 samples would average to). False when that cannot be shown cheaply.
     struct SampStart { int node; Mat m; double pix; };  // where samples of a footprint can start
-    bool samp_uniform(int n, const Pt q0[4], double pix, int depth, float out[4], const Mat &cur, SampStart *st) const {
+    // The descents samp_uniform made (cell offset and child per level): the start of the samples is composed
+    // from them only when the footprint turns out not uniform.
+    struct SampPath {
+        int n = 0;
+        struct Level { double sx, sy; int child; double cpix; } lv[100];
+        SampStart start(int node, Mat m, double pix, const PatternCtx &pc) const {
+            for (int i = 0; i < n; i++) {
+                m = m.then(Mat{1, 0, 0, 1, -lv[i].sx, -lv[i].sy}).then(pc.samp[size_t(lv[i].child)].inv);
+                node = lv[i].child;
+                pix = lv[i].cpix;
+            }
+            return SampStart{node, m, pix};
+        }
+    };
+    bool samp_uniform(int n, const Pt q0[4], double pix, int depth, float out[4], SampPath *st) const {
         const auto &N = pc_->samp[size_t(n)];
         double sx = cell_floor(q0[0].x - N.bx0, N.xs, N.ixs) * N.xs, sy = cell_floor(q0[0].y - N.by0, N.ys, N.iys) * N.ys;
         Pt q[4];
@@ -1802,10 +1834,8 @@ private:
             Pt cq[4];
             for (int i = 0; i < 4; i++) cq[i] = C.inv.apply(q[i]);
             // Every sample of the footprint lands in this child, inside this cell: they can start from there.
-            // (The composed matrix is only needed to record that start.)
-            const Mat cm = st ? cur.then(Mat{1, 0, 0, 1, -sx, -sy}).then(C.inv) : cur;
-            if (st) *st = SampStart{o.child, cm, cpix};
-            if (!samp_uniform(o.child, cq, cpix, depth + 1, out, cm, st) || out[3] < 0.99999f) return false;
+            if (st && st->n < 100) st->lv[st->n++] = {sx, sy, o.child, cpix};
+            if (!samp_uniform(o.child, cq, cpix, depth + 1, out, st) || out[3] < 0.99999f) return false;
             return true;
         }
         out[0] = out[1] = out[2] = out[3] = 0;  // no op here: transparent
@@ -2133,8 +2163,10 @@ private:
                         // The footprint of the 16 samples (their convex hull, inset from the pixel's corners).
                         const Pt c[4] = {inv.apply({x + 0.125, y + 0.125}), inv.apply({x + 0.875, y + 0.125}),
                                          inv.apply({x + 0.875, y + 0.875}), inv.apply({x + 0.125, y + 0.875})};
-                        if (samp_uniform(sn, c, pix, 0, out, inv, &st)) { if (tr_samp) uni_hits++; continue; }
+                        SampPath path;
+                        if (samp_uniform(sn, c, pix, 0, out, &path)) { if (tr_samp) uni_hits++; continue; }
                         if (tr_samp) uni_miss++;
+                        st = path.start(sn, inv, pix, *pc_);
                     }
                     const Mat &sm = st.m;
                     // Quarter by quarter (4 samples each): a uniform quarter needs no sampling either.
@@ -2146,7 +2178,7 @@ private:
                                 const Pt c[4] = {sm.apply({x + a0, y + b0}), sm.apply({x + a1, y + b0}),
                                                  sm.apply({x + a1, y + b1}), sm.apply({x + a0, y + b1})};
                                 float l[4];
-                                if (samp_uniform(st.node, c, st.pix, 0, l, sm, nullptr)) {
+                                if (samp_uniform(st.node, c, st.pix, 0, l, nullptr)) {
                                     for (int k = 0; k < 4; k++) acc[k] += 4 * l[k];
                                     continue;
                                 }
@@ -2184,9 +2216,12 @@ private:
                     const int j = ((y - Y0) % py + py) % py;
                     const float *row = tile.data() + size_t(j) * size_t(px) * 4;
                     int i = ((x0 - X0) % px + px) % px;
-                    for (int x = x0; x < x1; x++, out += 4) {
-                        std::memcpy(out, row + size_t(i) * 4, 4 * sizeof(float));
-                        if (++i == px) i = 0;
+                    for (int x = x0; x < x1;) {  // whole runs of the tile row
+                        const int k = std::min(px - i, x1 - x);
+                        std::memcpy(out, row + size_t(i) * 4, size_t(k) * 4 * sizeof(float));
+                        out += size_t(k) * 4;
+                        x += k;
+                        i = 0;
                     }
                 };
                 cv_.paint_shader(m, rep, ga, g().clip.get());

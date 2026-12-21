@@ -39,19 +39,25 @@ struct Huff {
         for (int len = 1; len < 15; len++) offs[len + 1] = u16(offs[len] + count[len]);
         for (int i = 0; i < n; i++)
             if (lens[i]) symbol[offs[lens[i]]++] = u16(i);
-        // Fill the fast table with bit-reversed codes.
-        std::fill(std::begin(fast), std::end(fast), u16(0));
+        // Fill the fast table with bit-reversed codes. With every code at most m <= LUT bits long the table has
+        // period 2^m: fill [0, 2^m), then copy it up (small tables, such as the code-length one, are the norm).
+        int maxlen = 0;
+        for (int len = 1; len < 16; len++)
+            if (count[len]) maxlen = len;
+        const int span = maxlen <= LUT ? 1 << std::max(maxlen, 1) : 1 << LUT;
+        std::fill(fast, fast + span, u16(0));
         int code = 0, k = 0;
         for (int len = 1; len < 16; len++) {
             for (int c = 0; c < count[len]; c++, k++, code++) {
                 if (len <= LUT) {
                     int rev = 0;
                     for (int b = 0; b < len; b++) rev |= ((code >> b) & 1) << (len - 1 - b);
-                    for (int f = rev; f < (1 << LUT); f += 1 << len) fast[f] = u16((symbol[k] << 4) | len);
+                    for (int f = rev; f < span; f += 1 << len) fast[f] = u16((symbol[k] << 4) | len);
                 }
             }
             code <<= 1;
         }
+        for (int have = span; have < (1 << LUT); have *= 2) std::memcpy(fast + have, fast, size_t(have) * sizeof(u16));
         return true;
     }
 };
