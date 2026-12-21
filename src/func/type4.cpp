@@ -1080,11 +1080,20 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     }
 
     if (getenv("PARROCHA_DUMP4")) {
-        for (const Program &pr : I.programs)
-            for (size_t i = 0; i < pr.then_.size() && i < 24; i++) {
-                const Instr &in = pr.then_[i];
-                fprintf(stderr, "  %zu: op %d dst %u a %u b %u c %u k %g bimm %d kb %g\n", i, int(in.op), in.dst, in.a, in.b, in.c, in.k, in.bimm, in.kb);
+        for (size_t q = 0; q < I.programs.size(); q++) {
+            const Program &pr = I.programs[q];
+            fprintf(stderr, "program %zu: cond r%u\n", q, pr.cond);
+            const char *names[] = {"pre", "then", "else"};
+            int s = 0;
+            for (auto *sec : {&pr.pre, &pr.then_, &pr.else_}) {
+                for (size_t i = 0; i < sec->size() && i < 48; i++) {
+                    const Instr &in = (*sec)[i];
+                    fprintf(stderr, "  %s %zu: op %d dst %u a %u b %u c %u k %g bimm %d kb %g\n", names[s], i, int(in.op), in.dst,
+                            in.a, in.b, in.c, in.k, in.bimm, in.kb);
+                }
+                s++;
             }
+        }
     }
     if (getenv("PARROCHA_TRAZA")) {
         size_t hist[64] = {}, total = 0;
@@ -1221,6 +1230,57 @@ inline __m256d sincos_deg4(__m256d x) {
     return _mm256_blendv_pd(sc, _mm256_sub_pd(zero, sc), _mm256_cmp_pd(qm, K(2.0), _CMP_GE_OQ));
 }
 
+#elif PARROCHA_NEON
+// 2 lanes of deg_lane + sincos_lane with NEON: the same operations in the same order as the scalar kernels and
+// sincos_deg4 (no FMA: -ffp-contract=off keeps vmulq/vaddq separate), so bit-identical to both.
+template <bool want_cos>
+inline float64x2_t sincos_deg2(float64x2_t x) {
+    auto K = [](double v) { return vdupq_n_f64(v); };
+    auto sel = [](uint64x2_t m, float64x2_t a, float64x2_t b) { return vbslq_f64(m, a, b); };  // m ? a : b
+    const float64x2_t zero = K(0.0), c360 = K(360.0);
+    // deg_lane
+    float64x2_t q = vrndq_f64(vmulq_f64(x, K(1.0 / 360.0)));
+    float64x2_t r = vsubq_f64(x, vmulq_f64(q, c360));
+    const uint64x2_t pos = vcgeq_f64(x, zero);
+    const uint64x2_t neg = vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(pos)));  // !(x >= 0), NaN included
+    r = sel(vandq_u64(pos, vcltq_f64(r, zero)), vaddq_f64(r, c360), r);
+    r = sel(vandq_u64(pos, vcgeq_f64(r, c360)), vsubq_f64(r, c360), r);
+    r = sel(vandq_u64(neg, vcgtq_f64(r, zero)), vsubq_f64(r, c360), r);
+    r = sel(vandq_u64(neg, vcleq_f64(r, K(-360.0))), vaddq_f64(r, c360), r);
+    x = vmulq_f64(r, K(3.14159265358979323846 / 180.0));
+    // sincos_lane
+    const float64x2_t qq = vrndnq_f64(vmulq_f64(x, K(6.36619772367581382433e-01)));
+    const float64x2_t t = vsubq_f64(x, vmulq_f64(qq, K(1.57079632673412561417e+00)));
+    float64x2_t w = vmulq_f64(qq, K(6.07710050630396597660e-11));
+    const float64x2_t t2 = vsubq_f64(t, w);
+    w = vsubq_f64(vmulq_f64(qq, K(2.02226624879595063154e-21)), vsubq_f64(vsubq_f64(t, t2), w));
+    const float64x2_t y0 = vsubq_f64(t2, w), y1 = vsubq_f64(vsubq_f64(t2, y0), w);
+    const float64x2_t z = vmulq_f64(y0, y0);
+    const float64x2_t v = vmulq_f64(z, y0);
+    float64x2_t rs = vaddq_f64(K(-2.50507602534068634195e-08), vmulq_f64(z, K(1.58969099521155010221e-10)));
+    rs = vaddq_f64(K(2.75573137070700676789e-06), vmulq_f64(z, rs));
+    rs = vaddq_f64(K(-1.98412698298579493134e-04), vmulq_f64(z, rs));
+    rs = vaddq_f64(K(8.33333333332248946124e-03), vmulq_f64(z, rs));
+    const float64x2_t inner = vsubq_f64(vmulq_f64(K(0.5), y1), vmulq_f64(v, rs));
+    const float64x2_t sn = vsubq_f64(y0, vsubq_f64(vsubq_f64(vmulq_f64(z, inner), y1), vmulq_f64(v, K(-1.66666666666666324348e-01))));
+    float64x2_t rc = vaddq_f64(K(2.08757232129817482790e-09), vmulq_f64(z, K(-1.13596475577881948265e-11)));
+    rc = vaddq_f64(K(-2.75573143513906633035e-07), vmulq_f64(z, rc));
+    rc = vaddq_f64(K(2.48015872894767294178e-05), vmulq_f64(z, rc));
+    rc = vaddq_f64(K(-1.38888888888741095749e-03), vmulq_f64(z, rc));
+    rc = vaddq_f64(K(4.16666666666666019037e-02), vmulq_f64(z, rc));
+    rc = vmulq_f64(z, rc);
+    const float64x2_t hz = vmulq_f64(K(0.5), z), ww = vsubq_f64(K(1.0), hz);
+    const float64x2_t cs = vaddq_f64(ww, vaddq_f64(vsubq_f64(vsubq_f64(K(1.0), ww), hz),
+                                                   vsubq_f64(vmulq_f64(z, rc), vmulq_f64(y0, y1))));
+    float64x2_t qm = vsubq_f64(qq, vmulq_f64(K(4.0), vrndmq_f64(vmulq_f64(qq, K(0.25)))));
+    if constexpr (want_cos) {
+        const float64x2_t p1 = vaddq_f64(qm, K(1.0));
+        qm = sel(vcgeq_f64(p1, K(4.0)), vsubq_f64(qm, K(3.0)), p1);
+    }
+    const uint64x2_t odd = vorrq_u64(vceqq_f64(qm, K(1.0)), vceqq_f64(qm, K(3.0)));
+    const float64x2_t sc = sel(odd, cs, sn);
+    return sel(vcgeq_f64(qm, K(2.0)), vsubq_f64(zero, sc), sc);
+}
 #endif
 
 // Integer a mod B (C semantics: sign of the dividend) for |v| < 2^24: float quotient off by at most one.
@@ -1543,6 +1603,15 @@ void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI
                 for (; i0 + 4 <= n; i0 += 4) {
                     __m256d x = _mm256_loadu_pd(a + i0);
                     _mm256_storeu_pd(d + i0, cosv ? sincos_deg4<true>(x) : sincos_deg4<false>(x));
+                }
+                for (int i = 0; i < i0; i++) odd |= !(std::fabs(a[i]) < 4503599627370496.0);
+            }
+#elif PARROCHA_NEON
+            if (!scalar_sin) {
+                const bool cosv = in.op == Op::Cos;
+                for (; i0 + 2 <= n; i0 += 2) {
+                    const float64x2_t x = vld1q_f64(a + i0);
+                    vst1q_f64(d + i0, cosv ? sincos_deg2<true>(x) : sincos_deg2<false>(x));
                 }
                 for (int i = 0; i < i0; i++) odd |= !(std::fabs(a[i]) < 4503599627370496.0);
             }
