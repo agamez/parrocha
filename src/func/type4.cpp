@@ -1335,9 +1335,10 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
     }
 }
 
-// One block of lanes [off, off + n): every instruction is elementwise, so blocks are independent.
+// One block of lanes [off, off + n): every instruction is elementwise, so blocks are independent. L is the
+// register row stride (Type4::LANES, or a small group in the streaming executor).
+template <int L = Type4::LANES>
 void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI) {
-    constexpr int L = Type4::LANES;
     for (const Instr &in : code) {
         if (in.op >= Op::IAdd) {
             i32 *d = RI + size_t(in.dst) * L + off;
@@ -1361,7 +1362,9 @@ void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI
                 break;
             }
             case Op::INeg: for (int i = 0; i < n; i++) d[i] = -a[i]; break;
-            case Op::IModChain: run_chain(*in.chain, RI, off, n); break;
+            case Op::IModChain:
+                if constexpr (L == Type4::LANES) run_chain(*in.chain, RI, off, n);
+                break;
             case Op::IMulAddAddModK: {
                 const i32 B = i32(in.k); const float invf = float(1.0 / in.k), invdn = float((1.0 / in.k) * (1.0 - 0x1p-21));
                 const i32 *c = RI + size_t(in.c) * L + off;
@@ -1609,6 +1612,153 @@ void exec(const std::vector<Instr> &code, double *R, int n, i32 *RI = nullptr) {
 
 }  // namespace
 
+// Streaming execution of a run of `count` units of one Brent-eligible program (q = 1) whose else branch is the
+// identity. A group of W slots holds lanes in an L1-resident register file; each lane iterates on its own and
+// leaves the group when its condition turns false (its state is then final: every later unit is the identity),
+// when the run ends, or when it has run the remainder after a detected cycle; the next lane takes its slot.
+// Per lane this is the batch path's arithmetic and the same Brent (tortoise at the run start, power-of-two
+// restarts, bit-for-bit comparison of the non-counter slots, counters advanced by whole cycles): same result.
+// Lanes [0, n) of `cur` (stride Type4::LANES) are read and overwritten with the state after the run.
+struct StreamOut { u64 lane_units = 0, cycles = 0; };
+template <int W>
+StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<double> &consts, u16 max_regs,
+                     size_t count, u64 counters, double *cur, int n) {
+    constexpr int L = Type4::LANES;
+    const size_t D = prs[0]->din, NR = size_t(max_regs) + consts.size();
+    std::vector<double> Rv(NR * W, 0.0), tort(D * W), st(D * W), delta(D * W, 0.0);
+    double *R = Rv.data();
+    for (size_t c = 0; c < consts.size(); c++) std::fill_n(R + (max_regs + c) * W, W, consts[c]);
+    int lane[W];
+    std::fill_n(lane, W, -1);
+    u64 done[W], pw[W], lam[W], rem[W];
+    double mult[W];
+    u8 det[W];
+    StreamOut so;
+    int next = 0, live = 0;
+    auto load = [&](int j) {
+        if (next >= n) { lane[j] = -1; return; }
+        const int li = next++;
+        lane[j] = li;
+        for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = tort[k * W + size_t(j)] = cur[k * L + size_t(li)];
+        done[j] = 0, pw[j] = 1, lam[j] = 0, det[j] = 0, rem[j] = 0, mult[j] = 0;
+        live++;
+    };
+    auto retire = [&](int j) {  // the state in registers 0..D-1 is final
+        const int li = lane[j];
+        for (size_t k = 0; k < D; k++) {
+            double v = R[k * W + size_t(j)];
+            if (det[j] && (counters >> k & 1)) v += mult[j] * delta[k * W + size_t(j)];
+            cur[k * L + size_t(li)] = v;
+        }
+        live--;
+        lane[j] = -1;
+    };
+    // Registers 0..D-1 (the incoming stack) are never written by `pre` or `then` (code generation does not free
+    // or reuse input slots): each unit blends its outputs back into them. A slot is refilled at a period boundary.
+    static_assert(W % 8 == 0);
+    for (;;) {
+        for (int j = 0; j < W; j++)
+            if (lane[j] < 0) load(j);
+        if (live == 0) break;
+        u8 took[W] = {};  // some unit of the period took its then branch (otherwise the state is unchanged)
+        if (prs.size() == 1) {
+            // One program: a false condition means a final state now (retired before `then`); every slot left is
+            // true, or empty with garbage that is never read, so the outputs need no blend.
+            const Program *pr = prs[0];
+            exec_blk<W>(pr->pre, R, 0, W, nullptr);
+            const double *c = R + size_t(pr->cond) * W;
+            int anyz = 0;
+            for (int j = 0; j < W; j++) anyz |= int(c[j] == 0);
+            if (anyz)
+                for (int j = 0; j < W; j++)
+                    if (lane[j] >= 0 && c[j] == 0) retire(j);
+            if (live == 0) continue;
+            exec_blk<W>(pr->then_, R, 0, W, nullptr);
+            for (size_t o = 0; o < D; o++) std::memcpy(st.data() + o * W, R + size_t(pr->out_then[o]) * W, sizeof(double) * W);
+            std::memcpy(R, st.data(), sizeof(double) * D * W);
+            std::fill_n(took, W, u8(1));
+        } else for (const Program *pr : prs) {
+            exec_blk<W>(pr->pre, R, 0, W, nullptr);
+            const double *c = R + size_t(pr->cond) * W;
+            int nt = 0;
+            for (int j = 0; j < W; j++) {
+                const u8 t = u8(c[j] != 0);
+                took[j] |= t;
+                nt += t;
+            }
+            if (!nt) continue;  // identity in every slot
+            exec_blk<W>(pr->then_, R, 0, W, nullptr);
+            for (size_t o = 0; o < D; o++) {
+                const double *t = R + size_t(pr->out_then[o]) * W, *e = R + o * W;
+                double *d = st.data() + o * W;
+                if (nt == W) std::memcpy(d, t, sizeof(double) * W);
+                else for (int j = 0; j < W; j++) d[j] = c[j] != 0 ? t[j] : e[j];
+            }
+            std::memcpy(R, st.data(), sizeof(double) * D * W);
+        }
+        // Period boundary: row-wise passes over all slots (empty slots compute garbage that is never read).
+        u8 ev[W];
+        {
+            u64 *__restrict dn = done, *__restrict lm = lam;
+            const u64 *__restrict pv = pw;
+            u8 eqf[W], same[W];
+            for (int j = 0; j < W; j++) eqf[j] = 1, same[j] = u8(took[j] == 0);
+            for (size_t k = 0; k < D; k++) {
+                const u64 *__restrict a = reinterpret_cast<const u64 *>(R + k * W);
+                if (counters >> k & 1) continue;
+                const u64 *__restrict b = reinterpret_cast<const u64 *>(tort.data() + k * W);
+                for (int j = 0; j < W; j++) eqf[j] &= u8(a[j] == b[j]);
+            }
+            for (int j = 0; j < W; j++) {
+                dn[j]++;
+                lm[j]++;
+                ev[j] = u8(eqf[j] | same[j] | u8(lm[j] == pv[j]) | u8(dn[j] >= count) | u8(det[j]));
+            }
+            // A period in which no unit took its then branch left the state unchanged: a fixed point, so every
+            // later period is the identity.
+            for (int j = 0; j < W; j++) ev[j] |= u8(same[j] << 1);
+        }
+        so.lane_units += u64(live) * prs.size();
+        for (int j = 0; j < W; j++) {
+            if ((j & 7) == 0) {  // skip 8 slots without events at once
+                u64 wv;
+                std::memcpy(&wv, ev + j, 8);
+                if (!wv) { j += 7; continue; }
+            }
+            if (!ev[j] || lane[j] < 0) continue;
+            if (ev[j] & 2) { retire(j); continue; }
+            if (done[j] >= count) { retire(j); continue; }
+            if (det[j]) {
+                if (--rem[j] == 0) retire(j);
+                continue;
+            }
+            bool eq = true;
+            for (size_t k = 0; k < D && eq; k++) {
+                if (counters >> k & 1) continue;
+                u64 a, b;
+                std::memcpy(&a, &R[k * W + size_t(j)], 8);
+                std::memcpy(&b, &tort[k * W + size_t(j)], 8);
+                eq = a == b;
+            }
+            if (eq) {
+                const u64 Rp = count - done[j], r = Rp % lam[j], m = Rp / lam[j];
+                for (size_t k = 0; k < D; k++)
+                    if (counters >> k & 1) delta[k * W + size_t(j)] = R[k * W + size_t(j)] - tort[k * W + size_t(j)];
+                det[j] = 1;
+                mult[j] = double(m);
+                rem[j] = r;
+                so.cycles++;
+                if (r == 0) retire(j);
+            } else if (lam[j] == pw[j]) {
+                for (size_t k = 0; k < D; k++) tort[k * W + size_t(j)] = R[k * W + size_t(j)];
+                pw[j] *= 2;
+                lam[j] = 0;
+            }
+        }
+    }
+    return so;
+}
+
 static std::atomic<u64> g_lanes{0}, g_cycles{0}, g_units{0}, g_batches{0}, g_lane_units{0};
 static std::atomic<u64> g_lam_hist[5], g_det_pos{0}, g_det_r{0};
 static std::atomic<u64> g_li_pre{0}, g_li_then{0}, g_li_else{0}, g_li_straight{0}, g_gathers{0};
@@ -1718,8 +1868,10 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
         int nf = 0;
         for (int i = 0; i < n; i++) nf += s.frozen[size_t(i)];
         if (nf < 16 || nf * 4 < n) return;
-        std::vector<int> order;
-        order.reserve(size_t(n));
+        // Only the first n entries move (the rest are already frozen and stay put); scratch buffers are reused.
+        static thread_local std::vector<int> order;
+        static thread_local std::vector<u64> tmpv;
+        order.clear();
         for (int i = 0; i < n; i++) if (!s.frozen[size_t(i)]) order.push_back(i);
         int na = int(order.size());
         for (int i = 0; i < n; i++) if (s.frozen[size_t(i)]) order.push_back(i);
@@ -1734,7 +1886,11 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
             std::memcpy(nxt + k * L + na, cur + k * L + na, sizeof(double) * size_t(n - na));
         }
         auto perm_v = [&](auto &v) {
-            auto c = v;
+            using T = typename std::decay_t<decltype(v)>::value_type;
+            static_assert(sizeof(T) <= sizeof(u64));
+            if (tmpv.size() < size_t(n)) tmpv.resize(size_t(L));
+            T *c = reinterpret_cast<T *>(tmpv.data());
+            std::memcpy(c, v.data(), sizeof(T) * size_t(n));
             for (int i = 0; i < n; i++) v[size_t(i)] = c[size_t(order[size_t(i)])];
         };
         perm_v(s.power);
@@ -1749,6 +1905,28 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
         if (pos >= run_end) {
             if (brent) freeze_due();  // pending freezes: their state held over the skipped no-op units
             start_run(pos);
+            static const bool no_stream = getenv("PARROCHA_NOSTREAM") != nullptr;
+            if (brent && !no_stream && size_t(I.max_regs) + I.consts.size() <= 256 && run_end - pos >= 64 * q) {
+                std::vector<const Program *> prs;
+                for (size_t k = 0; k < q; k++) {
+                    const Program &pk = I.programs[I.seq[pos + k]];
+                    if (!pk.has_if || !pk.identity_on_false || !pk.brent || pk.out_then.size() != pk.din || pk.din > 16) {
+                        prs.clear();
+                        break;
+                    }
+                    prs.push_back(&pk);
+                }
+                if (!prs.empty()) {
+                    StreamOut so = run_stream<32>(prs, I.consts, I.max_regs, (run_end - pos) / q, counters, cur, n);
+                    s.cycles_found += so.cycles;
+                    lane_units += so.lane_units;
+                    units_exec += run_end - pos;
+                    brent = false;
+                    pos = run_end;
+                    version++;
+                    continue;
+                }
+            }
         } else if (brent) {
             freeze_due();
         }
