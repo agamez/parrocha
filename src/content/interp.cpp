@@ -2413,17 +2413,21 @@ private:
         std::vector<float> img(size_t(W) * size_t(H) * 3);
         std::vector<u8> valid(size_t(W) * size_t(H));
         u64 tris = 0;
-        auto tri_band = [&](const V &a, const V &b, const V &c, int ylo, int yhi) {
+        // rev: triangles arrive in reverse painter's order, so a pixel already set keeps its value (the last
+        // triangle over it in painter's order got there first) and is skipped before any arithmetic.
+        auto tri_band = [&](const V &a, const V &b, const V &c, int ylo, int yhi, bool rev = false) -> u32 {
+            u32 set = 0;
             float y0 = fmin_i(a.y, fmin_i(b.y, c.y)), y1 = fmax_i(a.y, fmax_i(b.y, c.y));
-            if (!(y1 >= float(ylo) && y0 <= float(yhi) + 1.f)) return;
+            if (!(y1 >= float(ylo) && y0 <= float(yhi) + 1.f)) return 0;
             float x0 = fmin_i(a.x, fmin_i(b.x, c.x)), x1 = fmax_i(a.x, fmax_i(b.x, c.x));
             int ix0 = std::max(0, int(std::ceil(x0 - 0.5f))), ix1 = std::min(W - 1, int(std::floor(x1 - 0.5f)));
             int iy0 = std::max(ylo, int(std::ceil(y0 - 0.5f))), iy1 = std::min(yhi, int(std::floor(y1 - 0.5f)));
-            if (ix0 > ix1 || iy0 > iy1) return;
+            if (ix0 > ix1 || iy0 > iy1) return 0;
             double area = double(b.x - a.x) * (c.y - a.y) - double(b.y - a.y) * (c.x - a.x);
-            if (area == 0 || !std::isfinite(area)) return;
+            if (area == 0 || !std::isfinite(area)) return 0;
             for (int y = iy0; y <= iy1; y++)
                 for (int x = ix0; x <= ix1; x++) {
+                    if (rev && valid[size_t(y) * size_t(W) + size_t(x)]) continue;
                     double px = x + 0.5, py = y + 0.5;
                     double w0 = (double(b.x - px) * (c.y - py) - double(b.y - py) * (c.x - px)) / area;
                     double w1 = (double(c.x - px) * (a.y - py) - double(c.y - py) * (a.x - px)) / area;
@@ -2431,8 +2435,10 @@ private:
                     if (w0 < 0 || w1 < 0 || w2 < 0) continue;
                     size_t i = size_t(y) * size_t(W) + size_t(x);
                     for (int k = 0; k < 3; k++) img[i * 3 + size_t(k)] = float(w0 * a.c[k] + w1 * b.c[k] + w2 * c.c[k]);
+                    set += valid[i] == 0;
                     valid[i] = 1;
                 }
+            return set;
         };
         auto tri = [&](const V &a, const V &b, const V &c) { tris++; tri_band(a, b, c, 0, H - 1); };
         if (type == 5) {
@@ -2500,18 +2506,37 @@ private:
             Pool::get().parallel_for(std::min(nb, int(cpu_count())), [&](int) {
               u64 visited = 0;
               struct VA { std::atomic<u64> &a; u64 &v; ~VA() { a += v; } } va{visited_all, visited};
+              static const bool fwd = getenv("PARROCHA_MESHFWD") != nullptr;
               for (int bi; (bi = nextb.fetch_add(1)) < nb;) {
                 int ylo = int(i64(H) * bi / nb), yhi = int(i64(H) * (bi + 1) / nb) - 1;
-                for (size_t r = 1; r < rows; r++) {
+                if (fwd) {
+                    for (size_t r = 1; r < rows; r++) {
+                        const V *pv = lat.data() + (r - 1) * size_t(vpr), *rw = lat.data() + r * size_t(vpr);
+                        for (i64 k = 0; k < nck; k++) {
+                            float lo = clo[r * size_t(nck) + size_t(k)], hi = chi[r * size_t(nck) + size_t(k)];
+                            if (!(hi >= float(ylo) && lo <= float(yhi) + 1.f)) continue;  // all-NaN chunks draw nothing anyway
+                            visited += u64(std::min(vpr - 1, (k + 1) * CW) - k * CW) * 2;
+                            for (i64 i = k * CW; i < std::min(vpr - 1, (k + 1) * CW); i++) {
+                                tri_band(pv[i], pv[i + 1], rw[i], ylo, yhi);
+                                tri_band(pv[i + 1], rw[i + 1], rw[i], ylo, yhi);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Reverse painter's order; once every pixel of the band is set, nothing below can show.
+                u64 left = u64(W) * u64(yhi - ylo + 1);
+                for (size_t r = rows - 1; rows >= 2 && r >= 1 && left; r--) {
                     const V *pv = lat.data() + (r - 1) * size_t(vpr), *rw = lat.data() + r * size_t(vpr);
-                    for (i64 k = 0; k < nck; k++) {
+                    for (i64 k = nck - 1; k >= 0; k--) {
                         float lo = clo[r * size_t(nck) + size_t(k)], hi = chi[r * size_t(nck) + size_t(k)];
                         if (!(hi >= float(ylo) && lo <= float(yhi) + 1.f)) continue;  // all-NaN chunks draw nothing anyway
                         visited += u64(std::min(vpr - 1, (k + 1) * CW) - k * CW) * 2;
-                        for (i64 i = k * CW; i < std::min(vpr - 1, (k + 1) * CW); i++) {
-                            tri_band(pv[i], pv[i + 1], rw[i], ylo, yhi);
-                            tri_band(pv[i + 1], rw[i + 1], rw[i], ylo, yhi);
+                        for (i64 i = std::min(vpr - 1, (k + 1) * CW) - 1; i >= k * CW; i--) {
+                            left -= tri_band(pv[i + 1], rw[i + 1], rw[i], ylo, yhi, true);
+                            left -= tri_band(pv[i], pv[i + 1], rw[i], ylo, yhi, true);
                         }
+                        if (!left) break;
                     }
                 }
               }
