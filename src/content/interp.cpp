@@ -2446,8 +2446,27 @@ private:
             return v;
         };
         double cmax = std::ldexp(1.0, bpc) - 1, kmax = std::ldexp(1.0, bpcomp) - 1;
-        struct V { float x, y, c[3]; };
+        // col: bit position of the colour components still to decode (lattice vertices decoded on the fly get
+        // their colour only once a triangle sets a pixel); SIZE_MAX once c holds it.
+        struct V { float x, y; mutable float c[3]; mutable size_t col = SIZE_MAX; };
         const Mat &M = g().ctm;
+        auto fill_c = [&](const V &v) {
+            size_t pos = v.col;
+            double comp[4];
+            for (int c = 0; c < nc; c++) {
+                u64 r = 0;
+                if (!(pos & 7) && !(bpcomp & 7)) {
+                    const u8 *q = bp + (pos >> 3);
+                    for (int i = 0; i < bpcomp; i += 8) r = (r << 8) | *q++;
+                    pos += size_t(bpcomp);
+                } else {
+                    for (int i = 0; i < bpcomp; i++, pos++) r = (r << 1) | ((bp[pos >> 3] >> (7 - (pos & 7))) & 1);
+                }
+                comp[c] = D[4 + 2 * c] + double(r) * (D[5 + 2 * c] - D[4 + 2 * c]) / kmax;
+            }
+            to_rgb(comp, nc, v.c);
+            v.col = SIZE_MAX;
+        };
         auto read_vertex = [&](V *v) -> bool {
             bool ok = true;
             double x = D[0] + double(rd(bpc, &ok)) * (D[1] - D[0]) / cmax;
@@ -2477,6 +2496,7 @@ private:
             if (ix0 > ix1 || iy0 > iy1) return 0;
             double area = double(b.x - a.x) * (c.y - a.y) - double(b.y - a.y) * (c.x - a.x);
             if (area == 0 || !std::isfinite(area)) return 0;
+            bool have_c = false;
             for (int y = iy0; y <= iy1; y++)
                 for (int x = ix0; x <= ix1; x++) {
                     if (rev && valid[size_t(y) * size_t(W) + size_t(x)]) continue;
@@ -2485,6 +2505,12 @@ private:
                     double w1 = (double(c.x - px) * (a.y - py) - double(c.y - py) * (a.x - px)) / area;
                     double w2 = 1 - w0 - w1;
                     if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                    if (!have_c) {
+                        if (a.col != SIZE_MAX) fill_c(a);
+                        if (b.col != SIZE_MAX) fill_c(b);
+                        if (c.col != SIZE_MAX) fill_c(c);
+                        have_c = true;
+                    }
                     size_t i = size_t(y) * size_t(W) + size_t(x);
                     for (int k = 0; k < 3; k++) img[i * 3 + size_t(k)] = float(w0 * a.c[k] + w1 * b.c[k] + w2 * c.c[k]);
                     set += valid[i] == 0;
@@ -2499,10 +2525,9 @@ private:
             // Lattice vertices are fixed-size bit records (no flags): rows decode in parallel from their offsets.
             const size_t bpv = size_t(2 * bpc + nc * bpcomp);
             const size_t rows = nbits / (bpv * size_t(vpr));
-            // Default-initialised (no 180 MB zero fill for a 3000² lattice): every vertex is decoded below.
-            std::unique_ptr<V[]> lat_mem(new V[rows * size_t(vpr)]);
-            struct { V *p; V *data() const { return p; } V &operator[](size_t i) const { return p[i]; } } lat{lat_mem.get()};
-            auto rd_at = [&](size_t &pos, int nb) -> u64 {
+            // Vertices are decoded where the rasteriser needs them, straight from the stream bytes: no lattice
+            // array (180 MB of fresh pages for a 3000² mesh), and each vertex costs a few multiply-adds.
+            auto rd_at = [bp](size_t &pos, int nb) -> u64 {
                 u64 v = 0;
                 if (!(pos & 7) && !(nb & 7)) {
                     const u8 *q = bp + (pos >> 3);
@@ -2514,22 +2539,31 @@ private:
                 pos += size_t(nb);
                 return v;
             };
+            const bool c16 = bpc == 16 && bpv % 8 == 0;
+            const double dx0 = D[0], dx1 = D[1] - D[0], dy0 = D[2], dy1 = D[3] - D[2], cm = cmax;
+            const Mat MM = M;
+            auto dev_xy = [&, c16, dx0, dx1, dy0, dy1, cm, MM](size_t &pos, float *dx, float *dy) {
+                double x, y;
+                if (c16) {  // byte-aligned 16-bit coordinates (same arithmetic as the generic reader)
+                    const u8 *q = bp + (pos >> 3);
+                    x = dx0 + double((unsigned(q[0]) << 8) | q[1]) * dx1 / cm;
+                    y = dy0 + double((unsigned(q[2]) << 8) | q[3]) * dy1 / cm;
+                    pos += 32;
+                } else {
+                    x = D[0] + double(rd_at(pos, bpc)) * (D[1] - D[0]) / cmax;
+                    y = D[2] + double(rd_at(pos, bpc)) * (D[3] - D[2]) / cmax;
+                }
+                Pt d = MM.apply({x, y});
+                *dx = float(d.x);
+                *dy = float(d.y);
+            };
+            auto vtx = [&](size_t k, V &v) {
+                size_t pos = k * bpv;
+                dev_xy(pos, &v.x, &v.y);
+                v.col = pos;
+            };
             const int nchunks = int(std::min<size_t>(rows, 256));
             double mt0 = now();
-            Pool::get().parallel_for(nchunks, [&](int ci) {
-                size_t r0 = rows * size_t(ci) / size_t(nchunks), r1 = rows * size_t(ci + 1) / size_t(nchunks);
-                for (size_t k = r0 * size_t(vpr); k < r1 * size_t(vpr); k++) {
-                    size_t pos = k * bpv;
-                    double x = D[0] + double(rd_at(pos, bpc)) * (D[1] - D[0]) / cmax;
-                    double y = D[2] + double(rd_at(pos, bpc)) * (D[3] - D[2]) / cmax;
-                    double comp[4];
-                    for (int c = 0; c < nc; c++) comp[c] = D[4 + 2 * c] + double(rd_at(pos, bpcomp)) * (D[5 + 2 * c] - D[4 + 2 * c]) / kmax;
-                    Pt d = M.apply({x, y});
-                    lat[k].x = float(d.x);
-                    lat[k].y = float(d.y);
-                    to_rgb(comp, nc, lat[k].c);
-                }
-            });
             tris = rows > 1 ? u64(rows - 1) * u64(vpr - 1) * 2 : 0;
             // y-range of each strip (lattice rows r-1, r), in chunks of columns: a band skips whole chunks whose
             // range misses it (the chunk range contains each of its triangles' ranges: same result).
@@ -2538,17 +2572,28 @@ private:
             std::vector<float> clo(rows * size_t(nck)), chi(rows * size_t(nck));
             Pool::get().parallel_for(nchunks, [&](int ci) {
                 size_t r0 = std::max<size_t>(1, rows * size_t(ci) / size_t(nchunks)), r1 = rows * size_t(ci + 1) / size_t(nchunks);
+                std::vector<float> ya(static_cast<size_t>(vpr)), yb(static_cast<size_t>(vpr));
+                auto row_y = [&](size_t r, float *out) {
+                    for (i64 i = 0; i < vpr; i++) {
+                        size_t pos = (r * size_t(vpr) + size_t(i)) * bpv;
+                        float dx;
+                        dev_xy(pos, &dx, &out[i]);
+                    }
+                };
+                if (r0 < r1) row_y(r0 - 1, ya.data());
                 for (size_t r = r0; r < r1; r++) {
-                    const V *pv = lat.data() + (r - 1) * size_t(vpr), *rw = lat.data() + r * size_t(vpr);
+                    row_y(r, yb.data());
+                    const float *pv = ya.data(), *rw = yb.data();
                     for (i64 k = 0; k < nck; k++) {
                         float lo = INFINITY, hi = -INFINITY;
                         for (i64 i = k * CW; i <= std::min(vpr - 1, (k + 1) * CW); i++) {
-                            lo = fmin_i(lo, fmin_i(pv[i].y, rw[i].y));
-                            hi = fmax_i(hi, fmax_i(pv[i].y, rw[i].y));
+                            lo = fmin_i(lo, fmin_i(pv[i], rw[i]));
+                            hi = fmax_i(hi, fmax_i(pv[i], rw[i]));
                         }
                         clo[r * size_t(nck) + size_t(k)] = lo;
                         chi[r * size_t(nck) + size_t(k)] = hi;
                     }
+                    ya.swap(yb);
                 }
             });
             double mt1 = now();
@@ -2563,14 +2608,21 @@ private:
                 int ylo = int(i64(H) * bi / nb), yhi = int(i64(H) * (bi + 1) / nb) - 1;
                 if (fwd) {
                     for (size_t r = 1; r < rows; r++) {
-                        const V *pv = lat.data() + (r - 1) * size_t(vpr), *rw = lat.data() + r * size_t(vpr);
+                        const size_t pb = (r - 1) * size_t(vpr), rb = r * size_t(vpr);
                         for (i64 k = 0; k < nck; k++) {
                             float lo = clo[r * size_t(nck) + size_t(k)], hi = chi[r * size_t(nck) + size_t(k)];
                             if (!(hi >= float(ylo) && lo <= float(yhi) + 1.f)) continue;  // all-NaN chunks draw nothing anyway
                             visited += u64(std::min(vpr - 1, (k + 1) * CW) - k * CW) * 2;
+                            V p0, r0, p1, r1;
+                            vtx(pb + size_t(k * CW), p0);
+                            vtx(rb + size_t(k * CW), r0);
                             for (i64 i = k * CW; i < std::min(vpr - 1, (k + 1) * CW); i++) {
-                                tri_band(pv[i], pv[i + 1], rw[i], ylo, yhi);
-                                tri_band(pv[i + 1], rw[i + 1], rw[i], ylo, yhi);
+                                vtx(pb + size_t(i + 1), p1);
+                                vtx(rb + size_t(i + 1), r1);
+                                tri_band(p0, p1, r0, ylo, yhi);
+                                tri_band(p1, r1, r0, ylo, yhi);
+                                p0 = p1;
+                                r0 = r1;
                             }
                         }
                     }
@@ -2579,14 +2631,22 @@ private:
                 // Reverse painter's order; once every pixel of the band is set, nothing below can show.
                 u64 left = u64(W) * u64(yhi - ylo + 1);
                 for (size_t r = rows - 1; rows >= 2 && r >= 1 && left; r--) {
-                    const V *pv = lat.data() + (r - 1) * size_t(vpr), *rw = lat.data() + r * size_t(vpr);
+                    const size_t pb = (r - 1) * size_t(vpr), rb = r * size_t(vpr);
                     for (i64 k = nck - 1; k >= 0; k--) {
                         float lo = clo[r * size_t(nck) + size_t(k)], hi = chi[r * size_t(nck) + size_t(k)];
                         if (!(hi >= float(ylo) && lo <= float(yhi) + 1.f)) continue;  // all-NaN chunks draw nothing anyway
                         visited += u64(std::min(vpr - 1, (k + 1) * CW) - k * CW) * 2;
-                        for (i64 i = std::min(vpr - 1, (k + 1) * CW) - 1; i >= k * CW; i--) {
-                            left -= tri_band(pv[i + 1], rw[i + 1], rw[i], ylo, yhi, true);
-                            left -= tri_band(pv[i], pv[i + 1], rw[i], ylo, yhi, true);
+                        const i64 ie = std::min(vpr - 1, (k + 1) * CW);
+                        V p1, r1, p0, r0;
+                        vtx(pb + size_t(ie), p1);
+                        vtx(rb + size_t(ie), r1);
+                        for (i64 i = ie - 1; i >= k * CW; i--) {
+                            vtx(pb + size_t(i), p0);
+                            vtx(rb + size_t(i), r0);
+                            left -= tri_band(p1, r1, r0, ylo, yhi, true);
+                            left -= tri_band(p0, p1, r0, ylo, yhi, true);
+                            p1 = p0;
+                            r1 = r0;
                         }
                         if (!left) break;
                     }
