@@ -1952,9 +1952,10 @@ private:
         const int sn = no_samp ? -1 : samp_compile(pi.obj);
         double ts1 = now();
         if (sn >= 0) samp_means(sn);
-        if (sn >= 0 && getenv("PARROCHA_TRAZA") && now() - ts0 > 0.001)
+        const bool tr_compiled = sn >= 0 && getenv("PARROCHA_TRAZA") && now() - ts0 > 0.001;
+        if (tr_compiled)
             fprintf(stderr, "pattern sampler: %zu nodes, compile %.3fs, means %.3fs\n", pc_->samp.size(), ts1 - ts0, now() - ts1);
-        if (getenv("PARROCHA_TRAZA")) {
+        if (tr_compiled) {
             size_t mx = 0, tot = 0, rs = 0, rsn = 0, poly = 0, pat = 0;
             for (const auto &N : pc_->samp) {
                 mx = std::max(mx, N.ops.size());

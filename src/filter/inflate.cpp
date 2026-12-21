@@ -97,13 +97,18 @@ std::atomic<u64> a_blocks{0};
 thread_local u64 g_lits = 0, g_matches = 0, g_mlen = 0, g_short = 0;
 std::atomic<u64> a_lits{0}, a_matches{0}, a_mlen{0}, a_short{0};
 std::atomic<u64> g_slow_total{0};
-int decode(Bits &br, const Huff &h) {
+[[gnu::noinline]] int decode_slow(Bits &br, const Huff &h);
+// Table lookup inlined at every call site; codes longer than the table go to decode_slow.
+[[gnu::always_inline]] inline int decode(Bits &br, const Huff &h) {
     if (br.cnt < 16) br.refill();
     u16 e = h.fast[br.peek(LUT)];
-    if (e & 15) {
+    if (e & 15) [[likely]] {
         br.drop(e & 15);
         return e >> 4;
     }
+    return decode_slow(br, h);
+}
+int decode_slow(Bits &br, const Huff &h) {
     g_slow_codes++;
     // Slow canonical decode (codes longer than LUT bits).
     int code = 0, first = 0, index = 0;
