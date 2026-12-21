@@ -1489,7 +1489,7 @@ public:
         {
             std::vector<Obj> parts;
             if (contents.is(Kind::Array)) {
-                for (const Obj &o : st_.array(contents)) {
+                for (const Obj &o : arr(contents)) {
                     TRY(r, doc_.resolve(o));
                     parts.push_back(r);
                 }
@@ -2304,7 +2304,7 @@ private:
         F->nin = nin;
         if (f.is(Kind::Array)) {
             F->type = -1;
-            for (const Obj &e : st_.array(f)) {
+            for (const Obj &e : arr(f)) {
                 TRY(sub, load_pdffn(e, nin, depth + 1));
                 F->subs.push_back(std::move(sub));
             }
@@ -2317,7 +2317,7 @@ private:
             TRY(a, doc_.get(f, st_.intern(k)));
             std::vector<double> v;
             if (a.is(Kind::Array))
-                for (const Obj &e : st_.array(a)) { TRY(r, doc_.resolve(e)); v.push_back(r.num()); }
+                for (const Obj &e : arr(a)) { TRY(r, doc_.resolve(e)); v.push_back(r.num()); }
             return v;
         };
         TRY(ft, doc_.get(f, st_.intern("FunctionType")));
@@ -2346,7 +2346,7 @@ private:
         case 3: {
             TRY(fs, doc_.get(f, st_.intern("Functions")));
             if (!fs.is(Kind::Array) || fs.a == 0) return fail(Err::Syntax, "function 3: no Functions");
-            for (const Obj &e : st_.array(fs)) {
+            for (const Obj &e : arr(fs)) {
                 TRY(sub, load_pdffn(e, 1, depth + 1));
                 F->subs.push_back(std::move(sub));
             }
@@ -2953,7 +2953,7 @@ private:
         auto nums = [&](const char *k) -> Result<std::vector<double>> {
             TRY(a, doc_.get(sh, st_.intern(k)));
             std::vector<double> v;
-            if (a.is(Kind::Array)) for (const Obj &e : st_.array(a)) { TRY(r, doc_.resolve(e)); v.push_back(r.num()); }
+            if (a.is(Kind::Array)) for (const Obj &e : arr(a)) { TRY(r, doc_.resolve(e)); v.push_back(r.num()); }
             return v;
         };
         TRY(co, nums("Coords"));
@@ -3701,14 +3701,14 @@ private:
         if (dwo.is_num()) fe.dw = dwo.num() / 1000.0;
         TRY(wo, doc_.get(cf, st_.intern("W")));
         if (wo.is(Kind::Array)) {
-            auto w = st_.array(wo);
+            const std::vector<Obj> w = arr(wo);
             for (size_t i = 0; i + 1 < w.size();) {
                 TRY(a0, doc_.resolve(w[i]));
                 TRY(a1, doc_.resolve(w[i + 1]));
                 if (!a0.is_num()) break;
                 u32 first = u32(std::max(0.0, a0.num()));
                 if (a1.is(Kind::Array)) {
-                    auto ws = st_.array(a1);
+                    const std::vector<Obj> ws = arr(a1);
                     for (size_t k = 0; k < ws.size() && k < 65536; k++) {
                         TRY(wv, doc_.resolve(ws[k]));
                         if (wv.is_num()) fe.cidw[first + u32(k)] = wv.num() / 1000.0;
@@ -3870,7 +3870,7 @@ private:
         TRY(wa, doc_.get(fd, st_.intern("Widths")));
         if (wa.is(Kind::Array)) {
             int first = fc.is_num() ? int(fc.num()) : 0;
-            auto ws = st_.array(wa);
+            const std::vector<Obj> ws = arr(wa);
             for (size_t i = 0; i < ws.size(); i++) {
                 int c = first + int(i);
                 if (c < 0 || c > 255) continue;
@@ -4194,6 +4194,12 @@ private:
         return true;
     }
 
+    // A copy of an array's items. Store::array is a view into the store, which loading an object (resolve, get)
+    // may reallocate: loops that load while they walk an array walk a copy.
+    std::vector<Obj> arr(const Obj &a) const {
+        auto s = st_.array(a);
+        return {s.begin(), s.end()};
+    }
     Result<Obj> resource(const Obj &res, const char *cat, Bytes name) {
         if (!res.is(Kind::Dict)) return Obj::null();
         TRY(c, doc_.get(res, st_.intern(cat)));
@@ -4259,7 +4265,7 @@ private:
             if (gs.is(Kind::Ref)) return ocg_off(gs);
             auto ga = doc_.resolve(gs);
             if (!ga || !ga->is(Kind::Array) || ga->a == 0) return false;
-            for (const Obj &e : st_.array(*ga)) if (!ocg_off(e)) return false;
+            for (const Obj &e : arr(*ga)) if (!ocg_off(e)) return false;
             return true;
         }
         return ocg_off(ref);
@@ -5000,7 +5006,7 @@ private:
         Obj mo = st_.get(xo, st_.intern("Matrix"));
         TRY(mr, doc_.resolve(mo));
         if (mr.is(Kind::Array) && mr.a == 6) {
-            auto a = st_.array(mr);
+            const std::vector<Obj> a = arr(mr);
             double v[6];
             bool ok = true;
             for (int i = 0; i < 6; i++) {

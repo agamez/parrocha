@@ -1029,7 +1029,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
                 auto C = std::make_unique<ModChain>();
                 C->p = p;
                 u16 inv = 1;
-                for (int it = 0; it < 5; it++) inv = u16(inv * u16(2 - u16(u32(p) * inv)));
+                for (int it = 0; it < 5; it++) inv = u16(u32(inv) * u32(u16(2 - u16(u32(p) * inv))));  // u32: u16·u16 promotes to int and may overflow
                 if (u16(u32(p) * inv) != 1) return nullptr;
                 C->qinv = i16(inv);
                 int sh = 0;
