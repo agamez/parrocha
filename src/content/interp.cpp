@@ -907,7 +907,7 @@ struct PatternCtx {
     std::unordered_map<u64, std::array<float, 4>> avg;  // pattern stream → average premultiplied colour
     std::unordered_map<u64, std::shared_ptr<Tile>> tiles;
     std::unordered_map<u64, std::array<float, 4>> form_avg;  // form stream → average premultiplied colour
-    struct FormTex { int S; std::vector<float> rgba; };       // premultiplied, S×S, row 0 at the BBox top
+    struct FormTex { int S; std::vector<float, Canvas::NoInit<float>> rgba; };       // premultiplied, S×S, row 0 at the BBox top
     std::unordered_map<u64, std::shared_ptr<FormTex>> form_tex;
     std::unordered_set<u64> active;  // patterns being rendered (cycle guard)
     // Rasterised mesh shadings (colour per pixel and which pixels it sets), keyed by the stream's bytes in the
@@ -4513,10 +4513,26 @@ private:
             tc.flush();
             tex = std::make_shared<PatternCtx::FormTex>();
             tex->S = S;
-            tex->rgba.resize(size_t(S) * size_t(S) * 4);
-            for (size_t i = 0; i < size_t(S) * size_t(S); i++) {
-                for (int k = 0; k < 3; k++) tex->rgba[i * 4 + size_t(k)] = tc.rgb[i * 3 + size_t(k)];
-                tex->rgba[i * 4 + 3] = tc.alpha[i];
+            tex->rgba.resize(size_t(S) * size_t(S) * 4);  // uninitialised: every element is written below
+            {
+                const size_t np = size_t(S) * size_t(S);
+                auto copy = [&](size_t i0, size_t i1) {
+                    float *d = tex->rgba.data();
+                    for (size_t i = i0; i < i1; i++) {
+                        for (int k = 0; k < 3; k++) d[i * 4 + size_t(k)] = tc.rgb[i * 3 + size_t(k)];
+                        d[i * 4 + 3] = tc.alpha[i];
+                    }
+                };
+                const unsigned hw = cpu_count();
+                if (np >= (size_t(1) << 18) && hw > 1) {
+                    const int nb = int(std::min(hw, 16u)) * 2;
+                    std::atomic<int> next{0};
+                    Pool::get().parallel_for(int(std::min(hw, 16u)), [&](int) {
+                        for (int k; (k = next.fetch_add(1)) < nb;) copy(np * size_t(k) / size_t(nb), np * size_t(k + 1) / size_t(nb));
+                    });
+                } else {
+                    copy(0, np);
+                }
             }
             pc_->form_tex[key] = tex;
             cyc_build += cycles() - fc0;
