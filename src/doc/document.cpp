@@ -907,15 +907,25 @@ static bool skip_value(Lexer &lx, const Token &t) {
 // Byte scanner for the common shape of page-tree dicts: plain names, integers, references, reals, true/false/
 // null, nested << >> and [ ]. Returns 1 with *ni filled exactly as the lexer path would, or -1 (anything else:
 // strings, '#' escapes, comments, odd tokens) to let the lexer path decide.
+// Byte classes for the scanners below: bit 0 whitespace (as the lexer's, NUL included), bit 1 delimiter.
+struct PeekClass {
+    u8 c[256] = {};
+    constexpr PeekClass() {
+        for (u8 w : {u8(' '), u8('\n'), u8('\r'), u8('\t'), u8('\f'), u8(0)}) c[w] |= 1;
+        for (u8 d : {u8('('), u8(')'), u8('<'), u8('>'), u8('['), u8(']'), u8('{'), u8('}'), u8('/'), u8('%')}) c[d] |= 2;
+    }
+};
+static constexpr PeekClass kPeek{};
+
 static int fast_peek(Bytes src, size_t pos, NodeInfo *ni) {
     const u8 *p = src.p + pos, *e = src.p + src.n;
-    auto ws = [](u8 c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == 0; };
-    auto delim = [](u8 c) { return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%'; };
+    auto ws = [](u8 c) { return (kPeek.c[c] & 1) != 0; };
+    auto delim = [](u8 c) { return (kPeek.c[c] & 2) != 0; };
     auto skip_ws = [&] { while (p < e && ws(*p)) p++; };
     // A name after '/': regular characters up to whitespace or a delimiter. '#' → bail.
     auto name = [&](std::string_view *out) -> bool {
         const u8 *s0 = ++p;
-        while (p < e && !ws(*p) && !delim(*p)) {
+        while (p < e && !kPeek.c[*p]) {
             if (*p == '#') return false;
             p++;
         }
@@ -930,7 +940,7 @@ static int fast_peek(Bytes src, size_t pos, NodeInfo *ni) {
         const u8 *d0 = q;
         i64 x = 0;
         while (q < e && *q >= '0' && *q <= '9') x = x * 10 + (*q++ - '0');
-        if (q == d0 || q - d0 > 18 || (q < e && !ws(*q) && !delim(*q))) return false;
+        if (q == d0 || q - d0 > 18 || (q < e && !kPeek.c[*q])) return false;
         *v = neg ? -x : x;
         p = q;
         return true;
@@ -942,14 +952,14 @@ static int fast_peek(Bytes src, size_t pos, NodeInfo *ni) {
         bool dig = false;
         while (q < e && *q >= '0' && *q <= '9') { q++; dig = true; }
         if (q < e && *q == '.') { q++; while (q < e && *q >= '0' && *q <= '9') { q++; dig = true; } }
-        if (!dig || (q < e && !ws(*q) && !delim(*q))) return false;
+        if (!dig || (q < e && !kPeek.c[*q])) return false;
         p = q;
         return true;
     };
     auto word = [&](std::string_view w) -> bool {
         if (size_t(e - p) < w.size() || memcmp(p, w.data(), w.size()) != 0) return false;
         const u8 *q = p + w.size();
-        if (q < e && !ws(*q) && !delim(*q)) return false;
+        if (q < e && !kPeek.c[*q]) return false;
         p = q;
         return true;
     };
@@ -1196,13 +1206,14 @@ Result<bool> Document::build_tree_index() {
                 // One pass, stopping at the first hit (page-tree dicts usually start with such a key): the same
                 // test as memmem("/Kids") || memmem("/Type") || memchr('#'), without three calls per small object.
                 bool hit = false;
-                for (size_t k = 0; k < len; k++) {
+                auto at_k = [&](size_t k) {
                     const char c = b[k];
-                    if (c == '#') { hit = true; break; }
-                    if (c == '/' && k + 5 <= len &&
-                        ((b[k + 1] == 'K' && b[k + 2] == 'i' && b[k + 3] == 'd' && b[k + 4] == 's') ||
-                         (b[k + 1] == 'T' && b[k + 2] == 'y' && b[k + 3] == 'p' && b[k + 4] == 'e'))) { hit = true; break; }
-                }
+                    return c == '#' || (c == '/' && k + 5 <= len &&
+                                        ((b[k + 1] == 'K' && b[k + 2] == 'i' && b[k + 3] == 'd' && b[k + 4] == 's') ||
+                                         (b[k + 1] == 'T' && b[k + 2] == 'y' && b[k + 3] == 'p' && b[k + 4] == 'e')));
+                };
+                size_t k = 0;
+                for (; k < len && !hit; k++) hit = at_k(k);
                 if (!hit) continue;
             }
             record(w, num, src, size_t(at), ni);
