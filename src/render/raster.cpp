@@ -274,10 +274,11 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         ~RT() { if (on) fprintf(stderr, "rasterize big: %s %.4fs\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count()); }
     };
     const bool big_trace = trace && est > 2e6;
-    if (acc.stride && !noband && est > 2e6 && y1 - y0 >= 64 && hw > 1) {
+    if (acc.stride && !noband && est > 2e6 && y1 - y0 >= 64) {  // one core too: the bands set the image
         // A fixed band count: a band re-derives x at its first row, so the bands, not the threads, set the
-        // result; the same image whatever the core count.
-        const int nb = std::min(y1 - y0, 8);
+        // result; the same image whatever the core count. 16 keeps a 20-thread x86 as fast as its old 40 bands
+        // (ovillo: 8 bands +24%) and still splits evenly over 4-10 Apple cores.
+        const int nb = std::min(y1 - y0, 16);
         std::atomic<int> next{0};
         Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
             for (int k; (k = next.fetch_add(1)) < nb;) {
