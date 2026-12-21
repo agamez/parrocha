@@ -844,6 +844,17 @@ struct PatternCtx {
     struct FormTex { int S; std::vector<float> rgba; };       // premultiplied, S×S, row 0 at the BBox top
     std::unordered_map<u64, std::shared_ptr<FormTex>> form_tex;
     std::unordered_set<u64> active;  // patterns being rendered (cycle guard)
+    // Rasterised mesh shadings (colour per pixel and which pixels it sets), keyed by the stream's bytes in the
+    // file, the device matrix and the raster size: a mesh drawn again (say, as its own soft mask) is not decoded
+    // twice. At most two kept.
+    struct MeshImg {
+        u64 off, len;
+        int type, W, H;
+        double m[6];
+        std::shared_ptr<std::vector<float>> img;
+        std::shared_ptr<std::vector<u8>> valid;
+    };
+    std::vector<MeshImg> meshes;
     u64 pixels = 0;                  // tile pixels rendered (budget)
     int depth = 0;
     // Point-sampled coloured tiling patterns (see Interp::samp_compile): a cell recorded as opaque fills in
@@ -2391,6 +2402,22 @@ private:
         if (!ok_bits) return true;
         double mtd = now();
         if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "shade_mesh setup %.3fs\n", mtd - mt_total.t0);
+        static const bool no_mesh_cache = getenv("PARROCHA_NOMESHCACHE") != nullptr;
+        const StreamInfo &msi = st_.stream(sh);
+        const Mat &CM = g().ctm;
+        const double mkey[6] = {CM.a, CM.b, CM.c, CM.d, CM.e, CM.f};
+        for (const auto &e : pc_->meshes) {
+            if (no_mesh_cache || e.off != msi.offset || e.len != msi.length || e.type != type || e.W != cv_.w ||
+                e.H != cv_.h || std::memcmp(e.m, mkey, sizeof mkey) != 0)
+                continue;
+            cv_.blend = g().bm;
+            cv_.img_alpha = g().fa;
+            cv_.paint_image(0, 0, cv_.w, cv_.h, e.img->data(), e.valid->data(), g().clip.get());
+            cv_.blend = 0;
+            cv_.img_alpha = 1;
+            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh type %d: reused from the mesh cache\n", type);
+            return true;
+        }
         auto big = big_stream(sh, u64(4) << 20);
         decltype(doc_.stream_data(sh)) data;
         const u8 *bp;
@@ -2701,6 +2728,13 @@ private:
         cv_.blend = 0;
         cv_.img_alpha = 1;
         if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh type %d: %llu triangles, paint %.3fs\n", type, (unsigned long long)tris, now() - mt2);
+        if (!no_mesh_cache && msi.length >= (u64(1) << 20)) {  // only meshes worth keeping
+            if (pc_->meshes.size() >= 2) pc_->meshes.erase(pc_->meshes.begin());
+            PatternCtx::MeshImg e{msi.offset, msi.length, type, W, H, {}, std::make_shared<std::vector<float>>(std::move(img)),
+                                  std::make_shared<std::vector<u8>>(std::move(valid))};
+            std::memcpy(e.m, mkey, sizeof mkey);
+            pc_->meshes.push_back(std::move(e));
+        }
         return true;
     }
 
