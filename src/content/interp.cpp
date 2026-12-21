@@ -1886,7 +1886,6 @@ private:
         bool active = false;
     } tb_;
     std::unordered_map<u64, std::unique_ptr<FontEntry>> fonts_;
-    std::unordered_map<std::string, std::shared_ptr<Type1Font>> std_fonts_;
     int pending_clip_ = -1;  // -1 none, 0 nonzero, 1 even-odd
     std::unordered_set<i64> form_stack_;
     Polys scratch_;
@@ -3572,9 +3571,18 @@ private:
             }
             return std::string(cands[0]);
         }();
-        if (afm) *afm = load_afm(dir + "/" + stem + ".afm");
-        auto it = std_fonts_.find(stem);
-        if (it != std_fonts_.end()) return it->second;
+        // Process-wide: every page of a document (and every document) uses the same few files.
+        static std::mutex smu;
+        static std::unordered_map<std::string, std::shared_ptr<Type1Font>> loaded;
+        static std::unordered_map<std::string, std::unordered_map<std::string, double>> afms;
+        std::lock_guard<std::mutex> lk(smu);
+        if (afm) {
+            auto a = afms.find(stem);
+            if (a == afms.end()) a = afms.emplace(stem, load_afm(dir + "/" + stem + ".afm")).first;
+            *afm = a->second;
+        }
+        auto it = loaded.find(stem);
+        if (it != loaded.end()) return it->second;
         std::shared_ptr<Type1Font> f;
         if (FILE *fp = fopen((dir + "/" + stem + ".t1").c_str(), "rb")) {
             std::vector<u8> buf;
@@ -3585,7 +3593,7 @@ private:
             auto r = Type1Font::load(Bytes{buf.data(), buf.size()});
             if (r) f = std::shared_ptr<Type1Font>(std::move(*r));
         }
-        std_fonts_[stem] = f;
+        loaded[stem] = f;
         return f;
     }
 
@@ -4956,7 +4964,7 @@ private:
             end_path();
         }
         TRY(fres, doc_.get(xo, st_.intern("Resources")));
-        auto data = doc_.stream_data(xo);
+        auto data = doc_.stream_data_shared(xo);
         Result<bool> r = true;
         if (data) r = run(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : res, depth + 1);
         gs_.pop_back();

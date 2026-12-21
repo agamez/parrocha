@@ -425,6 +425,7 @@ bool Type1Font::run(const std::vector<u8> &cs, GlyphPath &out, int depth, T1Stat
 }
 
 const GlyphPath *Type1Font::glyph(const std::string &name) {
+    std::lock_guard<std::mutex> lk(mu_);
     auto it = cache_.find(name);
     if (it != cache_.end()) return it->second.get();
     auto cs = charstrings_.find(name);

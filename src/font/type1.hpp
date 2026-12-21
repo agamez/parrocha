@@ -2,6 +2,7 @@
 // Used for embedded /FontFile and for the standard 14 fonts, substituted by the URW base-35 clones when present.
 #pragma once
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -19,7 +20,7 @@ struct GlyphPath {
 class Type1Font {
 public:
     static Result<std::unique_ptr<Type1Font>> load(Bytes file);
-    // Outline of a glyph by name; nullptr when missing. Cached.
+    // Outline of a glyph by name; nullptr when missing. Cached; thread-safe, pointers stay valid.
     const GlyphPath *glyph(const std::string &name);
     std::string builtin_name(int code) const;  // from the font's /Encoding (StandardEncoding when "standard")
     double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};
@@ -28,6 +29,7 @@ private:
     std::vector<std::vector<u8>> subrs_;
     std::unordered_map<std::string, std::vector<u8>> charstrings_;
     std::unordered_map<std::string, std::unique_ptr<GlyphPath>> cache_;
+    std::mutex mu_;  // glyph() may be called from several threads (a font can be shared by every page)
     std::string encoding_[256];
     bool standard_encoding_ = true;
     int len_iv_ = 4;

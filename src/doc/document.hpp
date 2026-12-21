@@ -90,6 +90,9 @@ public:
     // partial: a stream longer than max_out returns its first max_out bytes instead of failing.
     Result<std::vector<u8>> stream_data(const Obj &stream, u64 max_out = 0, bool partial = false);
     Result<std::vector<FilterSpec>> filter_specs(const Obj &stream);
+    // stream_data for streams that are run repeatedly (form XObjects drawn on every page): decoded once per
+    // document and kept while they fit a byte budget. Null on a decoding error.
+    std::shared_ptr<const std::vector<u8>> stream_data_shared(const Obj &stream);
 
     const Obj &root() const { return root_; }
     i64 page_count() const { return page_count_; }
@@ -156,6 +159,9 @@ private:
     };
     std::unordered_map<u64, std::unique_ptr<ObjStm>> objstms_;
     bool bulk_decoded_ = false;
+    std::mutex shared_mu_;
+    std::unordered_map<u64, std::shared_ptr<const std::vector<u8>>> shared_streams_;  // by data offset
+    size_t shared_bytes_ = 0;
     Obj trailer_;
     Obj root_, pages_root_;
     i64 page_count_ = 0;

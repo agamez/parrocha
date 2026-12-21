@@ -808,6 +808,24 @@ Result<std::vector<u8>> Document::stream_data(const Obj &so, u64 max_out, bool p
     return decode_filters(file().sub(size_t(si.offset), size_t(si.length)), specs, max_out, partial);
 }
 
+std::shared_ptr<const std::vector<u8>> Document::stream_data_shared(const Obj &so) {
+    static const bool off = getenv("PARROCHA_NOFORMCACHE") != nullptr;
+    const u64 key = st_.stream(so).offset;
+    if (!off) {
+        std::lock_guard<std::mutex> lk(shared_mu_);
+        if (auto it = shared_streams_.find(key); it != shared_streams_.end()) return it->second;
+    }
+    auto r = stream_data(so);
+    if (!r) return nullptr;
+    auto p = std::make_shared<const std::vector<u8>>(std::move(*r));
+    constexpr size_t ONE = size_t(4) << 20, ALL = size_t(64) << 20;
+    if (!off && p->size() <= ONE) {
+        std::lock_guard<std::mutex> lk(shared_mu_);
+        if (shared_bytes_ + p->size() <= ALL && shared_streams_.emplace(key, p).second) shared_bytes_ += p->size();
+    }
+    return p;
+}
+
 // ------------------------------------------------------------------------------------------ pages
 
 Result<bool> Document::init_pages() {
