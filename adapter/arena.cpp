@@ -45,10 +45,6 @@ int main(int argc, char **argv) {
     if (!getenv("PARROCHA_MALLOC_DEFAULT")) {
         mallopt(M_MMAP_THRESHOLD, 32 << 20);
         mallopt(M_TRIM_THRESHOLD, 1 << 30);
-        // Two arenas instead of one per thread (up to 8 x cores): each thread arena keeps its own freed blocks
-        // resident, so peak RSS was 20-50 MB higher (cebolla 255 -> 212 MB, infinito deep page 215 -> 170 MB)
-        // for no measurable speed difference.
-        mallopt(M_ARENA_MAX, 2);
     }
 #endif
     tune_thread();
