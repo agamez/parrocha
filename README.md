@@ -97,6 +97,7 @@ on device-space size alone (never on recognising a file) and can be turned off f
 | Tiling-pattern cell < 1/0.6 px (the threshold of pdf-arena's reference renderer) | the cell's exact mean colour | `PARROCHA_NOPATSAMP=1` (old tile path) |
 | Form < 4 px | its average colour over its BBox, rendered once per form at 16 px | — |
 | Form ≤ 64 px | a texture rendered once per power-of-two size and resampled | `PARROCHA_NOFORMTEX=1` |
+| Transparency group ≤ 2048 px | a texture in quarter-octave sizes, resampled; a cached texture one step larger, or one step smaller but at most 3% short of the needed size, is reused instead of a rebuild | `PARROCHA_NOBIGTEX=1`, `PARROCHA_NONEARTEX=1` (reuse only) |
 | Glyph < ½ px | its ink area, as a box of side em/2 around its ink centroid | `PARROCHA_NODUST=1` |
 | Stroke < ¼ px wide | its ink area along the pixels each segment crosses (joins and caps dropped; dashes as alpha) | `PARROCHA_NOHAIR=1` |
 | Stroke < ½ px wide | joins dropped, caps as square extensions | — |
