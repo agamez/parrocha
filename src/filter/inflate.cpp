@@ -790,8 +790,10 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
         if ((cmf & 15) == 8 && (cmf >> 4) <= 7 && ((cmf << 8) | flg) % 31 == 0) start = (flg & 0x20) ? 6 : 2;
     }
     constexpr size_t WIN = 32768;
-    // Compressed bytes per zone: about 4 zones per thread, between 1 and 4 MiB.
-    const size_t zmax = getenv("PARROCHA_ZONE_KB") ? size_t(std::max(256, atoi(getenv("PARROCHA_ZONE_KB")))) << 10 : zone_max ? std::max(zone_max, size_t(256) << 10) : size_t(4) << 20;
+    // Compressed bytes per zone: about 4 zones per thread, between 1 and 2 MiB. A parked zone holds its output as
+    // u16 (~5x its input on images), and up to 2 x threads zones are live: 2 MiB keeps that near 400 MB on 20
+    // threads (4 MiB: ~750 MB) at the same speed.
+    const size_t zmax = getenv("PARROCHA_ZONE_KB") ? size_t(std::max(256, atoi(getenv("PARROCHA_ZONE_KB")))) << 10 : zone_max ? std::max(zone_max, size_t(256) << 10) : size_t(2) << 20;
     const size_t ZONE = std::clamp(in.n / (size_t(std::max(1u, nthreads)) * 4), std::min(size_t(1) << 20, zmax), zmax);
     const size_t NZ = in.n / ZONE;
     if (NZ < 2 || nthreads < 2) return false;
