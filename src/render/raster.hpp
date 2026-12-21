@@ -73,6 +73,7 @@ struct Canvas {
     void flush();
     // Per-pixel colours for the window [x0, x0+w) × [y0, y0+h); pixels with valid == 0 are left untouched.
     void paint_image(int x0, int y0, int w, int h, const float *rgb, const u8 *valid, const SpanMask *clip);
+    void paint_image_rows(int x0, int y0, int iw, int ih, const float *src, const u8 *valid, const SpanMask *clip, int ra, int rb);
     // A few spans of one row, coverage already including any clip.
     void paint_spans(int y, std::span<const Span> spans, const float color[3], float alpha) {
         if (!q_.empty()) drain();

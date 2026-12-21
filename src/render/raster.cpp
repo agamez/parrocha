@@ -707,7 +707,25 @@ void Canvas::paint(const SpanMask &m, const float color[3], float alpha, const S
 
 void Canvas::paint_image(int x0, int y0, int iw, int ih, const float *src, const u8 *valid, const SpanMask *clip) {
     if (!q_.empty()) drain();
-    for (int r = 0; r < ih; r++) {
+    // Rows are independent (each touches only its own row of rgb/alpha and its deferred run): big images are
+    // painted in row bands on the pool.
+    static const bool serial = getenv("PARROCHA_IMGSERIAL") != nullptr;
+    const unsigned hw = cpu_count();
+    if (!serial && hw > 1 && ih >= 64 && u64(iw) * u64(ih) >= 65536) {
+        const int nb = std::min(ih / 8, int(std::min(hw, 32u)) * 4);
+        std::atomic<int> next{0};
+        Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
+            for (int k; (k = next.fetch_add(1)) < nb;)
+                paint_image_rows(x0, y0, iw, ih, src, valid, clip, int(i64(ih) * k / nb), int(i64(ih) * (k + 1) / nb));
+        });
+        return;
+    }
+    paint_image_rows(x0, y0, iw, ih, src, valid, clip, 0, ih);
+}
+
+void Canvas::paint_image_rows(int x0, int y0, int iw, int ih, const float *src, const u8 *valid, const SpanMask *clip, int ra, int rb) {
+    (void)ih;
+    for (int r = ra; r < rb; r++) {
         int y = y0 + r;
         if (y < 0 || y >= h) continue;
         Deferred &d = def_[size_t(y)];
