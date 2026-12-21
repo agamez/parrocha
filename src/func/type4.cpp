@@ -513,6 +513,8 @@ struct Program {
     void (*jthen_all)(double *) = nullptr;
 };
 
+#include "type4_x64.inc"
+
 }  // namespace
 
 struct Type4::Impl {
@@ -525,9 +527,12 @@ struct Type4::Impl {
     std::vector<std::unique_ptr<ModChain>> chains;  // owned here, referenced by IModChain instructions
     bool has_int = false;        // some instructions use the integer register file
     std::vector<std::unique_ptr<a64::ExecMem>> jit;  // code of the programs' fused kernels
+#if PARROCHA_X64_JIT
+    std::vector<std::unique_ptr<X64Mem>> jit64;      // the same, on x86-64
+#endif
 };
 
-void jit_programs(Type4::Impl &I);  // fills Program::jpre / jthen where possible (AArch64 only)
+void jit_programs(Type4::Impl &I);  // fills Program::jpre / jthen where possible (AArch64; x86-64 with AVX2 on Linux)
 
 Type4::Type4() = default;
 Type4::~Type4() = default;
@@ -1806,9 +1811,10 @@ void exec(const std::vector<Instr> &code, double *R, int n, i32 *RI = nullptr) {
 // PARROCHA_NOJIT=1 turns it off.
 constexpr int JIT_W = 32;  // the run_stream<W> instance that calls the kernels
 
-#if PARROCHA_A64_JIT
+#if PARROCHA_A64_JIT || PARROCHA_X64_JIT
 namespace {
 
+#if PARROCHA_A64_JIT
 bool jit_op(const Instr &in) {
     switch (in.op) {
     case Op::Const: case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::MulAddK: case Op::Lt:
@@ -1955,6 +1961,7 @@ std::vector<u32> jit_emit(const std::vector<Instr> &code, size_t NR, u16 cbase, 
     as.ret();
     return as.w;
 }
+#endif
 
 // Test register file: every lane a different mix of awkward and ordinary values; constant rows uniform.
 void jit_fill(std::vector<double> &R, size_t NR, u16 cbase, const std::vector<double> &consts, u32 seed) {
@@ -1977,7 +1984,7 @@ bool same_bits(const double *a, const double *b, size_t n) { return std::memcmp(
 #endif
 
 void jit_programs(Type4::Impl &I) {
-#if PARROCHA_A64_JIT
+#if PARROCHA_A64_JIT || PARROCHA_X64_JIT
     static const bool off = getenv("PARROCHA_NOJIT") != nullptr;
     static const bool traza = getenv("PARROCHA_TRAZA") != nullptr;
     if (off || I.has_int) return;
@@ -1989,9 +1996,15 @@ void jit_programs(Type4::Impl &I) {
         for (int sec = 0; sec < 3; sec++) {  // pre, then (blended), then (every lane)
             const std::vector<Instr> &code = sec == 0 ? pr.pre : pr.then_;
             if (sec == 0 && code.empty()) continue;
+#if PARROCHA_A64_JIT
             std::vector<u32> w = jit_emit(code, NR, I.max_regs, sec == 0 ? nullptr : pr.out_then.data(), pr.din, pr.cond, sec != 2);
             if (w.empty()) continue;
             auto mem = std::make_unique<a64::ExecMem>(w);
+#else
+            std::vector<u8> w = x64_emit(code, NR, I.max_regs, sec == 0 ? nullptr : pr.out_then.data(), pr.din, pr.cond, sec != 2);
+            if (w.empty()) continue;
+            auto mem = std::make_unique<X64Mem>(w);
+#endif
             if (!mem->ok()) continue;
             auto fn = reinterpret_cast<void (*)(double *)>(const_cast<void *>(mem->entry()));
             bool ok = true;
@@ -2016,7 +2029,11 @@ void jit_programs(Type4::Impl &I) {
             if (!ok) { nbad++; continue; }
             (sec == 0 ? pr.jpre : sec == 1 ? pr.jthen : pr.jthen_all) = fn;
             (sec == 0 ? npre : nthen)++;
+#if PARROCHA_A64_JIT
             I.jit.push_back(std::move(mem));
+#else
+            I.jit64.push_back(std::move(mem));
+#endif
         }
     }
     if (traza) fprintf(stderr, "type4 jit: %d pre, %d then kernels; %d rejected by the check\n", npre, nthen, nbad);
@@ -2033,6 +2050,57 @@ void jit_programs(Type4::Impl &I) {
 // restarts, bit-for-bit comparison of the non-counter slots, counters advanced by whole cycles): same result.
 // Lanes [0, n) of `cur` (stride Type4::LANES) are read and overwritten with the state after the run.
 struct StreamOut { u64 lane_units = 0, cycles = 0; };
+// Bit j (j < W) set where a[j] == b[j] as 64-bit patterns, or where c[j] == 0.0 (both zeros; not NaN).
+template <int W>
+inline u64 mask_eq64(const u64 *a, const u64 *b) {
+    u64 m = 0;
+#if PARROCHA_AVX2
+    if constexpr (W % 4 == 0) {
+        for (int i = 0; i < W; i += 4) {
+            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i)),
+                          y = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i));
+            m |= u64(unsigned(_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(x, y))))) << i;
+        }
+        return m;
+    }
+#endif
+    for (int j = 0; j < W; j++) m |= u64(a[j] == b[j]) << j;
+    return m;
+}
+// min over v[0..W) (unsigned).
+template <int W>
+inline u64 min_u64(const u64 *v) {
+#if PARROCHA_AVX2
+    if constexpr (W % 4 == 0) {
+        const __m256i sb = _mm256_set1_epi64x(i64(0x8000000000000000ull));  // unsigned order as signed
+        __m256i m = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(v)), sb);
+        for (int i = 4; i < W; i += 4) {
+            const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(v + i)), sb);
+            m = _mm256_blendv_epi8(m, x, _mm256_cmpgt_epi64(m, x));
+        }
+        alignas(32) u64 t[4];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(t), _mm256_xor_si256(m, sb));
+        return std::min(std::min(t[0], t[1]), std::min(t[2], t[3]));
+    }
+#endif
+    u64 me = ~u64(0);
+    for (int j = 0; j < W; j++) me = std::min(me, v[j]);
+    return me;
+}
+template <int W>
+inline u64 mask_zero(const double *c) {
+    u64 m = 0;
+#if PARROCHA_AVX2
+    if constexpr (W % 4 == 0) {
+        const __m256d z = _mm256_setzero_pd();
+        for (int i = 0; i < W; i += 4)
+            m |= u64(unsigned(_mm256_movemask_pd(_mm256_cmp_pd(_mm256_loadu_pd(c + i), z, _CMP_EQ_OQ)))) << i;
+        return m;
+    }
+#endif
+    for (int j = 0; j < W; j++) m |= u64(c[j] == 0) << j;
+    return m;
+}
 template <int W>
 StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<double> &consts, u16 max_regs,
                      size_t count, u64 counters, double *cur, int n) {
@@ -2104,19 +2172,15 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             const Program *pr = prs[0];
             if (W == JIT_W && pr->jpre) pr->jpre(R);
             else exec_blk<W>(pr->pre, R, 0, W, nullptr);
-            const double *c = R + size_t(pr->cond) * W;
-            int anyz = 0;
-            for (int j = 0; j < W; j++) anyz |= int(c[j] == 0);
-            if (anyz) {
+            const u64 zm = mask_zero<W>(R + size_t(pr->cond) * W);
+            if (zm) {
                 bool retired = false;
-                for (u64 m = bits([&](int j) { return c[j] == 0; }) & ~empty; m; m &= m - 1) {
+                for (u64 m = zm & ~empty; m; m &= m - 1) {
                     retire(std::countr_zero(m));
                     retired = true;
                 }
                 if (retired) {
-                    u64 me = ~u64(0);
-                    for (int j = 0; j < W; j++) me = std::min(me, evt[j]);
-                    min_evt = me;
+                    min_evt = min_u64<W>(evt);
                 }
             }
             if (live == 0) continue;
@@ -2165,9 +2229,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         const u64 seeking = ~empty & ~known;  // slots whose state is compared with the tortoise
         if (k0 < D && seeking) {
             auto row_eq = [&](size_t k) {
-                const u64 *__restrict a = reinterpret_cast<const u64 *>(R + k * W);
-                const u64 *__restrict b = reinterpret_cast<const u64 *>(tort.data() + k * W);
-                return bits([&](int j) { return a[j] == b[j]; });
+                return mask_eq64<W>(reinterpret_cast<const u64 *>(R + k * W), reinterpret_cast<const u64 *>(tort.data() + k * W));
             };
             // The row that last ruled out every slot usually does again (rows that never change, such as a
             // pixel's coordinates, always match); otherwise the other rows until none is left.
@@ -2220,9 +2282,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 set_evt(j);
             }
         }
-        u64 me = ~u64(0);
-        for (int j = 0; j < W; j++) me = std::min(me, evt[j]);
-        min_evt = me;
+        min_evt = min_u64<W>(evt);
     }
     return so;
 }
