@@ -5,6 +5,7 @@
 #include <thread>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -648,6 +649,8 @@ void Canvas::drain() {
     q.swap(q_);
     q_pts_ = 0;
     const size_t n = q.size();
+    static const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+    const double dt0 = tr ? now() : 0;
     std::vector<SpanMask> masks(n);
     auto one = [&](size_t i) {
         SpanMask m = rasterize(q[i].p, q[i].rule, w, h);
@@ -662,6 +665,8 @@ void Canvas::drain() {
             for (size_t i; (i = next.fetch_add(1)) < n;) one(i);
         });
     }
+    const double dt1 = tr ? now() : 0;
+    struct DT { bool on; double t0, t1; size_t n; ~DT() { if (on) fprintf(stderr, "drain %zu fills: raster %.4fs, paint %.4fs\n", n, t1 - t0, now() - t1); } } dtr{tr, dt0, dt1, n};
     // Paint in queue order; rows are independent, so row bands paint in parallel with the same result.
     auto band = [&](int ya, int yb) {
         for (size_t i = 0; i < n; i++) {

@@ -133,9 +133,16 @@ Result<bool> MappedFile::open(const char *path) {
 }
 
 void lazy_table_unmap(void *p, size_t bytes) { if (p) munmap(p, bytes); }
-void *lazy_table_map(size_t bytes) {
+void *lazy_table_map(size_t bytes, bool huge) {
     void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | PARROCHA_MAP_NORESERVE, -1, 0);
-    return m == MAP_FAILED ? nullptr : m;
+    if (m == MAP_FAILED) return nullptr;
+#ifdef MADV_HUGEPAGE
+    static const bool nohuge = getenv("PARROCHA_NOHUGETABLE") != nullptr;
+    if (huge && !nohuge && bytes >= (size_t(8) << 20)) madvise(m, bytes, MADV_HUGEPAGE);
+#else
+    (void)huge;
+#endif
+    return m;
 }
 void lazy_table_zero(void *p, size_t bytes) {
     // Whole pages go back to the kernel (they read as zero again); the partial edges are cleared by hand.

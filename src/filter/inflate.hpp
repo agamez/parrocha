@@ -16,8 +16,10 @@ struct InflateResult {
 // plus complete=false; callers decide whether partial output is acceptable.
 // sink: streaming mode. Output is handed to the sink in chunks as it is produced and not kept (only the 32 KiB
 // window stays), so arbitrarily large streams decode in bounded memory; res.out is then empty.
+// reuse: a buffer whose memory becomes res.out (it is left empty), so repeated decodes on one thread do not
+// allocate, fault in and give back fresh memory each time.
 InflateResult inflate(Bytes in, u64 max_out, u64 size_hint = 0,
-                      const std::function<void(const u8 *, size_t)> *sink = nullptr);
+                      const std::function<void(const u8 *, size_t)> *sink = nullptr, std::vector<u8> *reuse = nullptr);
 
 // Parallel inflate of one large stream without flush points: zones start at probed block boundaries, decode
 // with window markers, then resolve against their predecessor's window (published in order).

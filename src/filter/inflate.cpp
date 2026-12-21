@@ -128,9 +128,15 @@ const u8 DEXT[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
 
 }  // namespace
 
-InflateResult inflate(Bytes in, u64 max_out, u64 size_hint, const std::function<void(const u8 *, size_t)> *sink) {
+InflateResult inflate(Bytes in, u64 max_out, u64 size_hint, const std::function<void(const u8 *, size_t)> *sink,
+                      std::vector<u8> *reuse) {
     InflateResult res;
     auto &out = res.out;
+    if (reuse && !sink) {
+        out = std::move(*reuse);
+        reuse->clear();
+        out.resize(out.capacity());  // already-resident memory: only the part never used before is zeroed
+    }
     constexpr size_t WIN = 32768, CHUNK = size_t(8) << 20;
     // out is the physical buffer (never shrunk while decoding); op is the logical length.
     size_t op = 0;
@@ -151,7 +157,7 @@ InflateResult inflate(Bytes in, u64 max_out, u64 size_hint, const std::function<
     if (sink) max_out = ~u64(0);
     {
         size_t init = sink ? CHUNK + WIN + 65536 : size_t(std::min<u64>(size_hint ? size_hint : in.n * 4, max_out)) + 65536;
-        out.resize(init);
+        if (out.size() < init) out.resize(init);
     }
     // room(): guarantees out.size() >= op + 300, delivering to the sink or growing.
     auto room = [&] {
@@ -399,9 +405,12 @@ int run_blocks(Bits &br, const u8 *base, u64 stop, T *out, size_t &op, R &&room,
                     sym = e >> 4;
                     if (sym < 256) {
                         out[op++] = T(sym);
-                        // A second literal from the bits already loaded (cnt >= 48 - 15).
-                        u16 e2 = L->fast[br.buf & MASK];
-                        if ((e2 & 15) && (e2 >> 4) < 256) {
+                        // Up to three more literals from the bits already loaded: table codes are at most LUT
+                        // (12) bits and the loop starts with >= 48, so four always fit.
+                        static_assert(LUT * 4 <= 48);
+                        for (int k = 0; k < 3; k++) {
+                            u16 e2 = L->fast[br.buf & MASK];
+                            if (!(e2 & 15) || (e2 >> 4) >= 256) break;
                             br.drop(e2 & 15);
                             out[op++] = T(e2 >> 4);
                         }

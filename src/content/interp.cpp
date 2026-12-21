@@ -2711,7 +2711,11 @@ private:
         };
         // Threads only pay off for large areas: small shadings (often thousands per page) run inline.
         size_t px = size_t(w) * size_t(h);
-        unsigned nt = std::max(1u, std::min({32u, cpu_count(), unsigned(px / 32768 + 1), unsigned(h)}));
+        // Threads by work as well as pixels: one per 32K pixels, or one per 2M pixel-instructions, whichever asks
+        // for more (a 100K-instruction function wants every core even on a small canvas).
+        const double fwork = double(px) * double(std::min<size_t>(fn->cost_hint(), size_t(1) << 20));
+        const unsigned by_px = unsigned(px / 32768 + 1), by_work = unsigned(std::min(fwork / (32768.0 * 64.0), 1e6)) + 1;
+        unsigned nt = std::max(1u, std::min({32u, cpu_count(), std::max(by_px, by_work), unsigned(h)}));
         Pool::get().parallel_for(int(nt), [&](int) { work(); });
         cv_.blend = g().bm;
         cv_.img_alpha = g().fa;

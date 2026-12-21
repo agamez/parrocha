@@ -52,6 +52,8 @@ public:
     // Lanes per eval() worth filling: branchy programs gain from wide batches (lanes freeze and compact);
     // straight-line code is cache-bound and prefers batches that stay in L1/L2.
     int batch_hint() const;
+    // Rough cost of one evaluation in instructions (the longest program): sizes the thread split.
+    size_t cost_hint() const;
 };
 
 // domain: 2·nin values (needed for the integer lowering's range analysis); null means unbounded.

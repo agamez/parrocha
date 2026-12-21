@@ -123,7 +123,7 @@ private:
     int fd_ = -1;
 };
 
-void *lazy_table_map(size_t bytes);
+void *lazy_table_map(size_t bytes, bool huge = false);
 void lazy_table_unmap(void *p, size_t bytes);
 void lazy_table_zero(void *p, size_t bytes);
 
@@ -150,10 +150,14 @@ public:
     }
     void clear() { resize(0); }
     void assign_zero(size_t n) { clear(); resize(n); }
+    // Dense tables read at random (xref, tree index): transparent huge pages from the next growth on, so a
+    // random access does not also miss the TLB. Not for sparse tables (each touched 2 MB page is resident).
+    void set_huge(bool h) { huge_ = h; }
 
 private:
     T *p_ = nullptr;
     size_t n_ = 0, cap_ = 0;
+    bool huge_ = false;
     bool grow(size_t n);
     void zero(size_t lo, size_t hi);
     void unmap();
@@ -164,7 +168,7 @@ bool LazyTable<T>::grow(size_t n) {
     // Reserve generously once (virtual only): 1.5x and at least 64 K slots, so repeated set_entry growth
     // copies rarely.
     size_t cap = std::max<size_t>({n, cap_ + cap_ / 2, size_t(1) << 16});
-    T *q = static_cast<T *>(lazy_table_map(cap * sizeof(T)));
+    T *q = static_cast<T *>(lazy_table_map(cap * sizeof(T), huge_));
     if (!q) return false;
     if (n_) std::memcpy(static_cast<void *>(q), static_cast<const void *>(p_), n_ * sizeof(T));
     unmap();

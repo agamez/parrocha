@@ -35,6 +35,7 @@ enum class Op : u8 {
     AddModK,  // (a + b) mod k, b or immediate kb (fused Add, ModK on the same register)
     // int32 forms (integer register file), chosen by range analysis where they are exact
     IAdd, ISub, IMul, IMulAddK, IAddModK, IModK, INeg,
+    IMulAddAddModK,  // RI[d] = (RI[c] + RI[a]·RI[b] + kb) mod k: an IMulAddK whose result only feeds the next IAddModK
     ICvi,  // RI[d] = trunc(R[a])
     IToD,  // R[d] = RI[a]
 };
@@ -425,6 +426,12 @@ Type4::Type4() = default;
 Type4::~Type4() = default;
 size_t Type4::units() const { return impl->seq.size(); }
 size_t Type4::programs() const { return impl->programs.size(); }
+
+size_t Type4::cost_hint() const {
+    size_t c = 1;
+    for (const Program &p : impl->programs) c = std::max(c, p.pre.size() + std::max(p.then_.size(), p.else_.size()));
+    return c;
+}
 
 int Type4::batch_hint() const {
     for (const auto &p : impl->programs)
@@ -830,13 +837,13 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
             case Op::ModK:
                 res = modr({std::trunc(A.lo), std::trunc(A.hi), true, 1}, x.k);
                 if (ints && fits(A.lo, A.hi, M24)) iop = Op::IModK;
-                nonneg_mod = A.lo >= 0;
+                nonneg_mod = A.lo >= 0 && x.k >= 16;
                 break;
             case Op::AddModK: {
                 RS v{A.lo + Bv.lo, A.hi + Bv.hi, true, 1};
                 res = modr(v, x.k);
                 if (ints && fits(v.lo, v.hi, M24)) iop = Op::IAddModK;
-                nonneg_mod = v.lo >= 0;
+                nonneg_mod = v.lo >= 0 && x.k >= 16;
                 break;
             }
             default: res = RS{}; break;
@@ -862,6 +869,34 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
             st[x.dst] = res;
         }
         for (u16 r : pr.out_then) as_dbl(r);
+        // Peephole: t = a·b + kb (IMulAddK) followed by d = (c + t) mod k (IAddModK into the same register, so t is
+        // dead) becomes one instruction: half the dispatch and half the instruction stream, no store/reload of t.
+        static const bool nofuse3 = getenv("PARROCHA_NOFUSE3") != nullptr;
+        if (nint > 0 && !nofuse3) {
+            std::vector<Instr> f;
+            f.reserve(outv.size());
+            size_t nf = 0;
+            for (size_t i = 0; i < outv.size(); i++) {
+                const Instr &x = outv[i];
+                if (i + 1 < outv.size() && x.op == Op::IMulAddK) {
+                    const Instr &y = outv[i + 1];
+                    if (y.op == Op::IAddModK && !y.bimm && y.dst == x.dst && ((y.a == x.dst) != (y.b == x.dst))) {
+                        Instr z = y;
+                        z.op = Op::IMulAddAddModK;
+                        z.a = x.a; z.b = x.b; z.c = y.a == x.dst ? y.b : y.a;
+                        z.kb = x.kb;
+                        f.push_back(z);
+                        i++; nf++;
+                        continue;
+                    }
+                }
+                f.push_back(x);
+            }
+            if (nf) {
+                outv = std::move(f);
+                if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4: %zu multiply-add-mod triples fused\n", nf);
+            }
+        }
         if (nint > 0) {
             pr.then_ = std::move(outv);
             I.has_int = true;
@@ -1025,13 +1060,11 @@ inline i32 imod_lane(i32 v, i32 B, float invf) {
     return m;
 }
 
-// imod_lane for dividends proven >= 0 (half the fix-ups).
-inline i32 imod_lane_nn(i32 v, i32 B, float invf) {
-    i32 q = i32(float(v) * invf);
-    i32 m = v - q * B;
-    m = m < 0 ? m + B : m;
-    m = m >= B ? m - B : m;
-    return m;
+// imod_lane for dividends proven >= 0 (and < 2^24): one-sided quotient, one unsigned min.
+inline i32 imod_lane_nn(i32 v, i32 B, float invdn) {  // as imod8_nn: invdn = (1/B)·(1 − 2^-21), B >= 16
+    i32 q = i32(float(v) * invdn);
+    u32 r = u32(v - q * B);
+    return i32(std::min(r, r - u32(B)));
 }
 
 #if PARROCHA_AVX2
@@ -1053,15 +1086,13 @@ inline __m256i imod8(__m256i v, __m256i B, __m256 invf) {
     return m;
 }
 
-// imod8 for dividends proven >= 0: the float quotient is off by at most one, either way.
-inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invf) {
-    __m256i q = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(v), invf));
-    __m256i m = _mm256_sub_epi32(v, _mm256_mullo_epi32(q, B));
-    m = _mm256_add_epi32(m, _mm256_and_si256(_mm256_cmpgt_epi32(_mm256_setzero_si256(), m), B));                 // m < 0
-    m = _mm256_sub_epi32(m, _mm256_and_si256(_mm256_cmpgt_epi32(m, _mm256_sub_epi32(B, _mm256_set1_epi32(1))), B));  // m >= B
-    return m;
+// imod8 for dividends proven >= 0 (and < 2^24, k >= 16), with invdn = (1/k)·(1 − 2^-21): the float quotient is then
+// never too large and at most one too small, so r = v − q·k lies in [0, 2k) and one unsigned min finishes it.
+inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
+    __m256i q = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(v), invdn));
+    __m256i r = _mm256_sub_epi32(v, _mm256_mullo_epi32(q, B));
+    return _mm256_min_epu32(r, _mm256_sub_epi32(r, B));
 }
-
 #endif
 
 // One block of lanes [off, off + n): every instruction is elementwise, so blocks are independent.
@@ -1090,27 +1121,49 @@ void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI
                 break;
             }
             case Op::INeg: for (int i = 0; i < n; i++) d[i] = -a[i]; break;
-            case Op::IModK: {
-                const i32 B = i32(in.k); const float invf = float(1.0 / in.k);
+            case Op::IMulAddAddModK: {
+                const i32 B = i32(in.k); const float invf = float(1.0 / in.k), invdn = float((1.0 / in.k) * (1.0 - 0x1p-21));
+                const i32 *c = RI + size_t(in.c) * L + off;
+                int i = 0;
 #if PARROCHA_AVX2
-                const __m256i VB = _mm256_set1_epi32(B); const __m256 VI = _mm256_set1_ps(invf);
+                const __m256i VB = _mm256_set1_epi32(B), K = _mm256_set1_epi32(kb); const __m256 VI = _mm256_set1_ps(invf), VD = _mm256_set1_ps(invdn);
+                if (in.nonneg)
+                    for (; i + 8 <= n; i += 8) {
+                        __m256i va = _mm256_loadu_si256((const __m256i *)(a + i)), vb = _mm256_loadu_si256((const __m256i *)(b + i));
+                        __m256i v = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(c + i)), _mm256_add_epi32(_mm256_mullo_epi32(va, vb), K));
+                        _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(v, VB, VD));
+                    }
+                for (; i + 8 <= n; i += 8) {
+                    __m256i va = _mm256_loadu_si256((const __m256i *)(a + i)), vb = _mm256_loadu_si256((const __m256i *)(b + i));
+                    __m256i v = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(c + i)), _mm256_add_epi32(_mm256_mullo_epi32(va, vb), K));
+                    _mm256_storeu_si256((__m256i *)(d + i), imod8(v, VB, VI));
+                }
+#endif
+                if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(c[i] + (a[i] * b[i] + kb), B, invdn);
+                for (; i < n; i++) d[i] = imod_lane(c[i] + (a[i] * b[i] + kb), B, invf);
+                break;
+            }
+            case Op::IModK: {
+                const i32 B = i32(in.k); const float invf = float(1.0 / in.k), invdn = float((1.0 / in.k) * (1.0 - 0x1p-21));
+#if PARROCHA_AVX2
+                const __m256i VB = _mm256_set1_epi32(B); const __m256 VI = _mm256_set1_ps(invf), VD = _mm256_set1_ps(invdn);
 #endif
                 int i = 0;
 #if PARROCHA_AVX2
                 if (in.nonneg)
                     for (; i + 8 <= n; i += 8)
-                        _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(_mm256_loadu_si256((const __m256i *)(a + i)), VB, VI));
+                        _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(_mm256_loadu_si256((const __m256i *)(a + i)), VB, VD));
                 for (; i + 8 <= n; i += 8)
                     _mm256_storeu_si256((__m256i *)(d + i), imod8(_mm256_loadu_si256((const __m256i *)(a + i)), VB, VI));
 #endif
-                if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i], B, invf);
+                if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i], B, invdn);
                 for (; i < n; i++) d[i] = imod_lane(a[i], B, invf);
                 break;
             }
             case Op::IAddModK: {
-                const i32 B = i32(in.k); const float invf = float(1.0 / in.k);
+                const i32 B = i32(in.k); const float invf = float(1.0 / in.k), invdn = float((1.0 / in.k) * (1.0 - 0x1p-21));
 #if PARROCHA_AVX2
-                const __m256i VB = _mm256_set1_epi32(B); const __m256 VI = _mm256_set1_ps(invf);
+                const __m256i VB = _mm256_set1_epi32(B); const __m256 VI = _mm256_set1_ps(invf), VD = _mm256_set1_ps(invdn);
 #endif
                 int i = 0;
                 if (imm) {
@@ -1118,11 +1171,11 @@ void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI
                     const __m256i K = _mm256_set1_epi32(kb);
                     if (in.nonneg)
                         for (; i + 8 <= n; i += 8)
-                            _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)), K), VB, VI));
+                            _mm256_storeu_si256((__m256i *)(d + i), imod8_nn(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)), K), VB, VD));
                     for (; i + 8 <= n; i += 8)
                         _mm256_storeu_si256((__m256i *)(d + i), imod8(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)), K), VB, VI));
 #endif
-                    if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i] + kb, B, invf);
+                    if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i] + kb, B, invdn);
                     for (; i < n; i++) d[i] = imod_lane(a[i] + kb, B, invf);
                 } else {
 #if PARROCHA_AVX2
@@ -1134,7 +1187,7 @@ void exec_blk(const std::vector<Instr> &code, double *R, int off, int n, i32 *RI
                         _mm256_storeu_si256((__m256i *)(d + i), imod8(_mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(a + i)),
                                                                                        _mm256_loadu_si256((const __m256i *)(b + i))), VB, VI));
 #endif
-                    if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i] + b[i], B, invf);
+                    if (in.nonneg) for (; i < n; i++) d[i] = imod_lane_nn(a[i] + b[i], B, invdn);
                     for (; i < n; i++) d[i] = imod_lane(a[i] + b[i], B, invf);
                 }
                 break;

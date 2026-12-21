@@ -1,6 +1,7 @@
 // Document: xref (table, stream, hybrid, /Prev chains, repair scan), lazy objects, object streams,
 // page lookup without recursion.
 #pragma once
+#include <atomic>
 #include <cstdlib>
 #include <deque>
 #include <algorithm>
@@ -22,7 +23,8 @@ struct FilterSpec {
 };
 
 // Decodes `raw` through the filter chain. Pure: safe to call from any thread.
-Result<std::vector<u8>> decode_filters(Bytes raw, const std::vector<FilterSpec> &specs, u64 max_out, bool partial = false);
+Result<std::vector<u8>> decode_filters(Bytes raw, const std::vector<FilterSpec> &specs, u64 max_out, bool partial = false,
+                                      std::vector<u8> *reuse = nullptr);  // reuse: see inflate()
 
 struct XEntry {  // 8 bytes: one per object (4 M objects in the infinito)
     u64 type : 2 = 0;   // 0 free/unknown, 1 in file at `off`, 2 in object stream `off` at index `idx`
@@ -111,6 +113,25 @@ private:
     bool peek_node(i64 num, NodeInfo *ni);
     Result<bool> node_info(const Obj &ref, NodeInfo *ni);
     Result<bool> build_tree_index();
+    // Second, lazy phase of the index: page-tree dicts stored as plain in-file objects (not in object streams).
+    // Run when the walk keeps meeting unindexed nodes; most deep trees live entirely in object streams.
+    void scan_infile_tree();
+    bool tree_infile_done_ = false;
+    u64 slow_since_index_ = 0;
+    unsigned tree_workers_ = 1;
+    // Chain-shaped page trees (each node: one page, then the next node). A node's depth there is
+    // page_count − /Count, so index records place themselves (depth → object number + 1) without a traversal;
+    // chain_validate() then checks every link in parallel, and page() jumps straight to the target depth.
+    std::unique_ptr<std::atomic<u32>[]> chain_slot_;
+    i64 chain_n_ = 0;        // slots allocated (page_count_ when the index was built)
+    int chain_state_ = 0;    // 0 not validated, 1 valid, -1 not a chain
+    i64 chain_end_ = 0;      // depth of the last node (all its kids are pages)
+    std::vector<u8> chain_attrs_;  // inheritable attributes defined at each depth
+    void chain_place(i64 num, const NodeInfo &ni) {
+        if (chain_slot_ && ni.has_kids && !ni.typed_page && ni.count >= 1 && ni.count <= chain_n_ && u64(num) < UINT32_MAX)
+            chain_slot_[size_t(chain_n_ - ni.count)].store(u32(num + 1), std::memory_order_relaxed);
+    }
+    bool chain_validate();
     LazyTable<TreeRec> tree_;
     const bool getenv_noslowwalk_ = getenv("PARROCHA_NOFASTWALK") != nullptr;
     std::vector<std::vector<Obj>> tree_kid_pools_;
