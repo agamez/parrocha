@@ -716,6 +716,7 @@ void Canvas::drain() {
         run_end[i] = i + 1 < n && !noseam && std::memcmp(q[i].c, q[i + 1].c, sizeof q[i].c) == 0 ? run_end[i + 1] : i + 1;
     auto band = [&](int ya, int yb) {
         std::vector<float> sc, sa, pr;  // per row: Σ coverage, Σ coverage·alpha, Π(1 − coverage·alpha)
+        std::vector<i32> cx0, cx1, ctouch;
         std::vector<Span> out;
         for (size_t i = 0; i < n;) {
             const size_t j = run_end[i];
@@ -731,42 +732,56 @@ void Canvas::drain() {
                 a = std::min(a, std::max(ya, masks[k].y0));
                 b = std::max(b, std::min(yb, masks[k].y0 + masks[k].h));
             }
-            if (sc.empty()) sc.assign(size_t(w), 0.f), sa.assign(size_t(w), 0.f), pr.assign(size_t(w), 1.f);
-            for (int y = a; y < b; y++) {
-                i32 x0 = w, x1 = 0;
-                int touched = 0;
+            // Mask-major over chunks of rows: each mask's rows are read in order (per row, every mask of the
+            // run would otherwise be visited, one cache miss each); per pixel the fills still add in queue order.
+            constexpr int CH = 16;
+            if (sc.empty()) {
+                sc.assign(size_t(w) * CH, 0.f), sa.assign(size_t(w) * CH, 0.f), pr.assign(size_t(w) * CH, 1.f);
+                cx0.assign(CH, 0), cx1.assign(CH, 0), ctouch.assign(CH, 0);
+            }
+            for (int c0 = a; c0 < b; c0 += CH) {
+                const int c1 = std::min(b, c0 + CH);
+                for (int r = 0; r < c1 - c0; r++) cx0[size_t(r)] = w, cx1[size_t(r)] = 0, ctouch[size_t(r)] = 0;
                 for (size_t k = i; k < j; k++) {
                     const SpanMask &m = masks[k];
-                    if (y < m.y0 || y >= m.y0 + m.h) continue;
+                    const int ra = std::max(c0, m.y0), rb = std::min(c1, m.y0 + m.h);
                     const float ga = q[k].a;
-                    auto row = m.at_row(y);
-                    if (row.empty()) continue;
-                    touched++;
-                    for (const Span &sp : row) {
-                        x0 = std::min(x0, sp.x0);
-                        x1 = std::max(x1, sp.x1);
-                        const float c = sp.a, ca = c * ga;
-                        for (i32 x = sp.x0; x < sp.x1; x++) {
-                            sc[size_t(x)] += c;
-                            sa[size_t(x)] += ca;
-                            pr[size_t(x)] *= 1.f - ca;
+                    for (int y = ra; y < rb; y++) {
+                        auto row = m.at_row(y);
+                        if (row.empty()) continue;
+                        const size_t r = size_t(y - c0);
+                        ctouch[r]++;
+                        float *scr = sc.data() + r * size_t(w), *sar = sa.data() + r * size_t(w), *prr = pr.data() + r * size_t(w);
+                        for (const Span &sp : row) {
+                            cx0[r] = std::min(cx0[r], sp.x0);
+                            cx1[r] = std::max(cx1[r], sp.x1);
+                            const float c = sp.a, ca = c * ga;
+                            for (i32 x = sp.x0; x < sp.x1; x++) {
+                                scr[x] += c;
+                                sar[x] += ca;
+                                prr[x] *= 1.f - ca;
+                            }
                         }
                     }
                 }
-                if (touched == 0) continue;
-                out.clear();
-                for (i32 x = x0; x < x1; x++) {
-                    const float c = sc[size_t(x)];
-                    float ink = c <= 1.0001f ? std::min(1.f, sa[size_t(x)]) : 1.f - pr[size_t(x)];
-                    sc[size_t(x)] = 0.f;
-                    sa[size_t(x)] = 0.f;
-                    pr[size_t(x)] = 1.f;
-                    if (!(ink > 0.f)) continue;
-                    if (ink > 1.f) ink = 1.f;
-                    if (!out.empty() && out.back().x1 == x && out.back().a == ink) out.back().x1 = x + 1;
-                    else out.push_back(Span{x, x + 1, ink});
+                for (int y = c0; y < c1; y++) {
+                    const size_t r = size_t(y - c0);
+                    if (ctouch[r] == 0) continue;
+                    float *scr = sc.data() + r * size_t(w), *sar = sa.data() + r * size_t(w), *prr = pr.data() + r * size_t(w);
+                    out.clear();
+                    for (i32 x = cx0[r]; x < cx1[r]; x++) {
+                        const float c = scr[x];
+                        float ink = c <= 1.0001f ? std::min(1.f, sar[x]) : 1.f - prr[x];
+                        scr[x] = 0.f;
+                        sar[x] = 0.f;
+                        prr[x] = 1.f;
+                        if (!(ink > 0.f)) continue;
+                        if (ink > 1.f) ink = 1.f;
+                        if (!out.empty() && out.back().x1 == x && out.back().a == ink) out.back().x1 = x + 1;
+                        else out.push_back(Span{x, x + 1, ink});
+                    }
+                    if (!out.empty()) paint_row(y, out, q[i].c, 1.f);
                 }
-                if (!out.empty()) paint_row(y, out, q[i].c, 1.f);
             }
             i = j;
         }
