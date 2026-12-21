@@ -859,6 +859,7 @@ struct PatternCtx {
     };
     struct SampNode {
         double bx0 = 0, by0 = 0, xs = 1, ys = 1;
+        double ixs = 1, iys = 1;  // 1/xs, 1/ys (see cell_floor)
         Mat inv;              // parent pattern space → this pattern's space (inverse of its /Matrix)
         double inv_ex = 1;    // a length in the parent's units, in this pattern's units
         std::vector<SampOp> ops;
@@ -1545,6 +1546,8 @@ private:
         n.ys = pi.ystep;
         n.inv = inv;
         n.inv_ex = 1.0 / pm.expansion();
+        n.ixs = 1.0 / n.xs;
+        n.iys = 1.0 / n.ys;
         for (RecOp &o : ops) {
             PatternCtx::SampOp so;
             so.p = std::move(o.p);
@@ -1620,12 +1623,19 @@ private:
         static const double v = getenv("PARROCHA_SAMPLOD") ? atof(getenv("PARROCHA_SAMPLOD")) : 1.0 / 0.6;
         return v;
     }
+    // floor(a / s), bit for bit, through a multiply by is = 1/s: the two can only disagree when the quotient is
+    // within rounding of an integer, and there the division is done.
+    static double cell_floor(double a, double s, double is) {
+        const double q = a * is, f = std::floor(q);
+        if (q - f > 1e-9 && f + 1 - q > 1e-9) return f;
+        return std::floor(a / s);
+    }
     // Premultiplied colour at (x, y) in node n's pattern space; `pix` is a device pixel in those units.
     void samp_at(int n, double x, double y, double pix, int depth, float out[4]) const {
         const auto &N = pc_->samp[size_t(n)];
         double u = x - N.bx0, v = y - N.by0;
-        u = u - std::floor(u / N.xs) * N.xs + N.bx0;
-        v = v - std::floor(v / N.ys) * N.ys + N.by0;
+        u = u - cell_floor(u, N.xs, N.ixs) * N.xs + N.bx0;
+        v = v - cell_floor(v, N.ys, N.iys) * N.ys + N.by0;
         float acc[4] = {0, 0, 0, 0};
         for (size_t k = N.ops.size(); k-- > 0;) {
             const auto &o = N.ops[k];
@@ -1664,7 +1674,7 @@ private:
     struct SampStart { int node; Mat m; double pix; };  // where samples of a footprint can start
     bool samp_uniform(int n, const Pt q0[4], double pix, int depth, float out[4], const Mat &cur, SampStart *st) const {
         const auto &N = pc_->samp[size_t(n)];
-        double sx = std::floor((q0[0].x - N.bx0) / N.xs) * N.xs, sy = std::floor((q0[0].y - N.by0) / N.ys) * N.ys;
+        double sx = cell_floor(q0[0].x - N.bx0, N.xs, N.ixs) * N.xs, sy = cell_floor(q0[0].y - N.by0, N.ys, N.iys) * N.ys;
         Pt q[4];
         double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
         for (int i = 0; i < 4; i++) {
@@ -1715,7 +1725,8 @@ private:
             Pt cq[4];
             for (int i = 0; i < 4; i++) cq[i] = C.inv.apply(q[i]);
             // Every sample of the footprint lands in this child, inside this cell: they can start from there.
-            const Mat cm = cur.then(Mat{1, 0, 0, 1, -sx, -sy}).then(C.inv);
+            // (The composed matrix is only needed to record that start.)
+            const Mat cm = st ? cur.then(Mat{1, 0, 0, 1, -sx, -sy}).then(C.inv) : cur;
             if (st) *st = SampStart{o.child, cm, cpix};
             if (!samp_uniform(o.child, cq, cpix, depth + 1, out, cm, st) || out[3] < 0.99999f) return false;
             return true;
@@ -1932,6 +1943,19 @@ private:
         if (sn >= 0) samp_means(sn);
         if (sn >= 0 && getenv("PARROCHA_TRAZA") && now() - ts0 > 0.001)
             fprintf(stderr, "pattern sampler: %zu nodes, compile %.3fs, means %.3fs\n", pc_->samp.size(), ts1 - ts0, now() - ts1);
+        if (getenv("PARROCHA_TRAZA")) {
+            size_t mx = 0, tot = 0, rs = 0, rsn = 0, poly = 0, pat = 0;
+            for (const auto &N : pc_->samp) {
+                mx = std::max(mx, N.ops.size());
+                tot += N.ops.size();
+                for (const auto &o : N.ops) {
+                    if (o.rectset) { rs++; rsn += o.rects.size(); }
+                    else if (!o.rect) poly++;
+                    pat += o.child >= 0;
+                }
+            }
+            fprintf(stderr, "pattern sampler: ops %zu (max %zu per node), rectsets %zu (%zu rects), polys %zu, pattern-filled %zu\n", tot, mx, rs, rsn, poly, pat);
+        }
         if (sn >= 0 && cell < samp_lod()) {
             const auto &a = pc_->samp[size_t(sn)].avg;
             if (a[3] <= 0.f) return true;
