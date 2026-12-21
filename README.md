@@ -78,10 +78,14 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
 - **Rasteriser**: anti-aliased scan conversion into span masks, non-zero and even-odd, with clip intersection
   on spans; 8-bit RGBA compositing with all PDF blend modes (including over transparent backdrops, per
   ISO 32000 §11.3.6), soft masks and transparency groups rendered as textures.
+  Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
+  cannot overlap there, so their ink adds instead of compositing, and shapes that only touch leave no seam
+  where their anti-aliased edges meet (`PARROCHA_NOSEAMLESS=1` composites each fill on its own).
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
   and CID-keyed composite fonts.
 - **Functions and shadings**: PostScript (type 4) functions are compiled to a register program, with range
   analysis that moves integer-valued code to 32-bit integer lanes and SIMD kernels for the hot operators;
+  long chains of `(c + a·b + k) mod p` with a small odd p run exactly in 16-bit Montgomery form;
   shadings of types 1–7.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.

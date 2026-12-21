@@ -88,6 +88,7 @@ private:
     };
     std::vector<QFill> q_;
     size_t q_pts_ = 0;
+    float last_small_c_[3] = {-1.f, -1.f, -1.f};  // colour of the last fill() call
     struct Deferred {
         i32 x0 = 0, x1 = 0;  // empty when x1 <= x0
         float c[3] = {0, 0, 0};

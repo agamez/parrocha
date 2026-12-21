@@ -654,7 +654,11 @@ void Canvas::fill(const Polys &p, Rule rule, const float color[3], float alpha, 
     // Only fills tall enough to be worth a task are queued; the rest paint now (after the queue, keeping order).
     static const bool off = getenv("PARROCHA_NOQUEUE") != nullptr;
     double rows = std::fmin(p.bbox.y1, double(h)) - std::fmax(p.bbox.y0, 0.0);
-    if (off || !(rows >= 24) || cpu_count() < 2) {
+    // A small fill also joins the queue when it continues a run of its colour (see drain), or may start one.
+    const bool joins = !q_.empty() ? std::memcmp(q_.back().c, color, sizeof q_.back().c) == 0
+                                   : std::memcmp(last_small_c_, color, sizeof last_small_c_) == 0;
+    std::memcpy(last_small_c_, color, sizeof last_small_c_);
+    if (off || (!(rows >= 24) && !joins) || cpu_count() < 2) {
         if (!q_.empty()) drain();
         SpanMask m = rasterize(p, rule, w, h);
         paint(m, color, alpha, clip.get());
@@ -690,11 +694,68 @@ void Canvas::drain() {
     const double dt1 = tr ? now() : 0;
     struct DT { bool on; double t0, t1; size_t n; ~DT() { if (on) fprintf(stderr, "drain %zu fills: raster %.4fs, paint %.4fs\n", n, t1 - t0, now() - t1); } } dtr{tr, dt0, dt1, n};
     // Paint in queue order; rows are independent, so row bands paint in parallel with the same result.
+    // Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
+    // cannot overlap there, so their ink adds (Σ c·α, exact for shapes that only touch, with no seam where
+    // antialiased edges meet); elsewhere they composite one over the other as before (1 − Π(1 − c·α)).
+    static const bool noseam = getenv("PARROCHA_NOSEAMLESS") != nullptr;
+    std::vector<size_t> run_end(n);
+    for (size_t i = n; i-- > 0;)
+        run_end[i] = i + 1 < n && !noseam && std::memcmp(q[i].c, q[i + 1].c, sizeof q[i].c) == 0 ? run_end[i + 1] : i + 1;
     auto band = [&](int ya, int yb) {
-        for (size_t i = 0; i < n; i++) {
-            const SpanMask &m = masks[i];
-            int a = std::max(ya, m.y0), b = std::min(yb, m.y0 + m.h);
-            for (int y = a; y < b; y++) paint_row(y, m.at_row(y), q[i].c, q[i].a);
+        std::vector<float> sc, sa, pr;  // per row: Σ coverage, Σ coverage·alpha, Π(1 − coverage·alpha)
+        std::vector<Span> out;
+        for (size_t i = 0; i < n;) {
+            const size_t j = run_end[i];
+            if (j - i == 1) {
+                const SpanMask &m = masks[i];
+                int a = std::max(ya, m.y0), b = std::min(yb, m.y0 + m.h);
+                for (int y = a; y < b; y++) paint_row(y, m.at_row(y), q[i].c, q[i].a);
+                i = j;
+                continue;
+            }
+            int a = yb, b = ya;
+            for (size_t k = i; k < j; k++) {
+                a = std::min(a, std::max(ya, masks[k].y0));
+                b = std::max(b, std::min(yb, masks[k].y0 + masks[k].h));
+            }
+            if (sc.empty()) sc.assign(size_t(w), 0.f), sa.assign(size_t(w), 0.f), pr.assign(size_t(w), 1.f);
+            for (int y = a; y < b; y++) {
+                i32 x0 = w, x1 = 0;
+                int touched = 0;
+                for (size_t k = i; k < j; k++) {
+                    const SpanMask &m = masks[k];
+                    if (y < m.y0 || y >= m.y0 + m.h) continue;
+                    const float ga = q[k].a;
+                    auto row = m.at_row(y);
+                    if (row.empty()) continue;
+                    touched++;
+                    for (const Span &sp : row) {
+                        x0 = std::min(x0, sp.x0);
+                        x1 = std::max(x1, sp.x1);
+                        const float c = sp.a, ca = c * ga;
+                        for (i32 x = sp.x0; x < sp.x1; x++) {
+                            sc[size_t(x)] += c;
+                            sa[size_t(x)] += ca;
+                            pr[size_t(x)] *= 1.f - ca;
+                        }
+                    }
+                }
+                if (touched == 0) continue;
+                out.clear();
+                for (i32 x = x0; x < x1; x++) {
+                    const float c = sc[size_t(x)];
+                    float ink = c <= 1.0001f ? std::min(1.f, sa[size_t(x)]) : 1.f - pr[size_t(x)];
+                    sc[size_t(x)] = 0.f;
+                    sa[size_t(x)] = 0.f;
+                    pr[size_t(x)] = 1.f;
+                    if (!(ink > 0.f)) continue;
+                    if (ink > 1.f) ink = 1.f;
+                    if (!out.empty() && out.back().x1 == x && out.back().a == ink) out.back().x1 = x + 1;
+                    else out.push_back(Span{x, x + 1, ink});
+                }
+                if (!out.empty()) paint_row(y, out, q[i].c, 1.f);
+            }
+            i = j;
         }
     };
     if (nt <= 1) {
