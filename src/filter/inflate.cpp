@@ -131,6 +131,29 @@ const u16 DBASE[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193
                        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
 const u8 DEXT[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
+// Packed tables for inflate's fast loop, built from a Huff's primary table (one per block). An entry gives
+// everything a symbol needs with no second lookup: bits 0-7 the bits to consume (code + extra), 8-11 the code
+// length (where the extra bits start), 16-31 the value (literal byte, or length / distance base). Bit 15 marks a
+// literal; 0 marks a code longer than the table, the end of the block or an invalid symbol (the slow path).
+struct PackedTables {
+    u32 lit[1 << LUT], dist[1 << LUT];
+    void build(const Huff &L, const Huff &D) {
+        for (u32 i = 0; i < (1u << LUT); i++) {
+            const u16 e = L.fast[i];
+            const u32 l = e & 15, sym = e >> 4;
+            u32 v = 0;
+            if (l) {
+                if (sym < 256) v = sym << 16 | 1u << 15 | l;
+                else if (sym >= 257 && sym < 286) v = u32(LBASE[sym - 257]) << 16 | l << 8 | (l + LEXT[sym - 257]);
+            }
+            lit[i] = v;
+            const u16 f = D.fast[i];
+            const u32 dl = f & 15, ds = f >> 4;
+            dist[i] = dl && ds < 30 ? u32(DBASE[ds]) << 16 | dl << 8 | (dl + DEXT[ds]) : 0;
+        }
+    }
+};
+
 }  // namespace
 
 InflateResult inflate(Bytes in, u64 max_out, u64 size_hint, const std::function<void(const u8 *, size_t)> *sink,
@@ -197,6 +220,7 @@ InflateResult inflate(Bytes in, u64 max_out, u64 size_hint, const std::function<
         return true;
     }();
     (void)fixed_ready;
+    static const PackedTables fixed_packed = [] { PackedTables t; t.build(fixed_lit, fixed_dist); return t; }();
 
     for (;;) {
         if (br.over()) return res;
@@ -244,8 +268,99 @@ InflateResult inflate(Bytes in, u64 max_out, u64 size_hint, const std::function<
                 L = &lit;
                 D = &dist;
             }
+            static const bool no_fast = getenv("PARROCHA_NOFASTINFLATE") != nullptr;
+            PackedTables dynp;
+            const PackedTables *P = &fixed_packed;
+            if (!no_fast && type == 2) {
+                dynp.build(lit, dist);
+                P = &dynp;
+            }
             for (;;) {
                 room();
+                // Fast loop: the decoder state in locals. Bytes are stored through a u8 pointer, which may alias
+                // anything, so state kept in memory (op, the buffer, the bit reader) would be reloaded after every
+                // store. Runs while 16 input bytes and 300 output bytes remain, and hands codes longer than the
+                // table and the end of the block to the symbol-by-symbol code below.
+                if (!no_fast) {
+                    u8 *const ob = out.data();
+                    const size_t olim = std::min<size_t>(out.size(), size_t(std::min<u64>(max_out, ~size_t(0))));
+                    size_t o = op;
+                    u64 buf = br.buf;
+                    int cnt = br.cnt;
+                    const u8 *ip = br.p;
+                    const u8 *const iend = br.end;
+                    const u32 *const lt = P->lit, *const dt = P->dist;
+                    constexpr u64 MASK = (u64(1) << LUT) - 1;
+                    bool bad = false;
+                    while (iend - ip >= 16 && o + 300 <= olim) {
+                        if (cnt < 48) {  // branch-light refill (Bits::refill)
+                            u64 v;
+                            std::memcpy(&v, ip, 8);
+                            buf |= v << cnt;
+                            ip += (63 - cnt) >> 3;
+                            cnt |= 56;
+                        }
+                        u32 e = lt[buf & MASK];
+                        if (e & (1u << 15)) {  // literal; up to three more: 4 x LUT bits fit in the 48
+                            buf >>= (e & 0xff);
+                            cnt -= int(e & 0xff);
+                            ob[o++] = u8(e >> 16);
+                            e = lt[buf & MASK];
+                            if (e & (1u << 15)) {
+                                buf >>= (e & 0xff);
+                                cnt -= int(e & 0xff);
+                                ob[o++] = u8(e >> 16);
+                                e = lt[buf & MASK];
+                                if (e & (1u << 15)) {
+                                    buf >>= (e & 0xff);
+                                    cnt -= int(e & 0xff);
+                                    ob[o++] = u8(e >> 16);
+                                    e = lt[buf & MASK];
+                                    if (e & (1u << 15)) {
+                                        buf >>= (e & 0xff);
+                                        cnt -= int(e & 0xff);
+                                        ob[o++] = u8(e >> 16);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if (!e) break;  // longer code, end of block or invalid: below
+                        // Length (<= 20 bits with its extra) then distance (<= 25 bits): 45 of the >= 48 loaded.
+                        // A distance code longer than the table goes below, before anything is consumed.
+                        const u32 lt_bits = e & 0xff;
+                        const u64 rest = buf >> lt_bits;
+                        const u32 de = dt[rest & MASK];
+                        if (!de) break;
+                        const u32 len = (e >> 16) + u32((buf & ((u64(1) << lt_bits) - 1)) >> ((e >> 8) & 15));
+                        const u32 dbits = de & 0xff;
+                        const u32 d = (de >> 16) + u32((rest & ((u64(1) << dbits) - 1)) >> ((de >> 8) & 15));
+                        buf = rest >> dbits;
+                        cnt -= int(lt_bits + dbits);
+                        if (d > o) { bad = true; break; }
+                        // Refill before the copy (its loads do not depend on the copy, so they overlap it).
+                        if (cnt < 48) {
+                            u64 v;
+                            std::memcpy(&v, ip, 8);
+                            buf |= v << cnt;
+                            ip += (63 - cnt) >> 3;
+                            cnt |= 56;
+                        }
+                        u8 *dst = ob + o;
+                        const u8 *src = dst - d;
+                        if (d >= 16) for (u32 i = 0; i < len; i += 16) std::memcpy(dst + i, src + i, 16);
+                        else if (d == 1) std::memset(dst, src[0], len);
+                        else if (d >= 8) for (u32 i = 0; i < len; i += 8) std::memcpy(dst + i, src + i, 8);
+                        else for (u32 i = 0; i < len; i++) dst[i] = src[i];
+                        o += len;
+                    }
+                    op = o;
+                    br.buf = buf;
+                    br.cnt = cnt;
+                    br.p = ip;
+                    if (bad) return res;
+                    room();
+                }
                 int sym = decode(br, *L);
                 if (sym < 0 || br.over()) return res;
                 if (sym < 256) {
