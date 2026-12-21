@@ -1452,21 +1452,20 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
             default: kern.template operator()<-1>(); break;
             }
 #elif PARROCHA_NEON
-            // The scalar loop below with 8 int16 lanes per vector (clang widens it to 4 int32 lanes). mulhi as
-            // smull/smull2 + uzp2; (h + RND) >> sh, computed in int by the scalar code, is the rounding shift srshr.
+            // The scalar loop below with 8 int16 lanes per vector, on the doubling high half sqdmulh = ⌊2xy / 2^16⌋
+            // (it saturates only for −2^15 · −2^15; P and V are positive). Montgomery: ab and mp agree in their low
+            // 16 bits, so ⌊2ab/2^16⌋ − ⌊2mp/2^16⌋ = 2(ab − mp)/2^16 exactly and the halving subtract shsub gives
+            // hi − hm. Barrett: with h2 = ⌊2sV/2^16⌋, ⌊h2/2⌋ = h, and (h + 2^(sh−1)) >> sh = (h2 + 2^sh) >> (sh + 1),
+            // the rounding shift srshr by sh + 1 (computed without overflow).
             const int16x8_t vP = vdupq_n_s16(P), vQ = vdupq_n_s16(QI), vV = vdupq_n_s16(V), vK = vdupq_n_s16(K);
-            auto mulhi = [](int16x8_t a, int16x8_t b) {
-                return vuzp2q_s16(vreinterpretq_s16_s32(vmull_s16(vget_low_s16(a), vget_low_s16(b))),
-                                  vreinterpretq_s16_s32(vmull_high_s16(a, b)));
-            };
             auto kern = [&]<int SH>() {
                 for (int i = 0; i < mv; i += 8) {
                     const int16x8_t a = vld1q_s16(A + i), b = vld1q_s16(B + i);
-                    const int16x8_t lo = vmulq_s16(a, b), hi = mulhi(a, b);
-                    const int16x8_t hm = mulhi(vmulq_s16(lo, vQ), vP);
-                    const int16x8_t sv = vaddq_s16(vsubq_s16(hi, hm), vaddq_s16(vK, vld1q_s16(Cc + i)));
-                    const int16x8_t h = mulhi(sv, vV);
-                    const int16x8_t q = SH > 0 ? vrshrq_n_s16(h, SH > 0 ? SH : 1) : vrshlq_s16(h, vdupq_n_s16(i16(-sh)));
+                    const int16x8_t lo = vmulq_s16(a, b), hi2 = vqdmulhq_s16(a, b);
+                    const int16x8_t hm2 = vqdmulhq_s16(vmulq_s16(lo, vQ), vP);
+                    const int16x8_t sv = vaddq_s16(vhsubq_s16(hi2, hm2), vaddq_s16(vK, vld1q_s16(Cc + i)));
+                    const int16x8_t h2 = vqdmulhq_s16(sv, vV);
+                    const int16x8_t q = SH > 0 ? vrshrq_n_s16(h2, SH > 0 ? SH + 1 : 1) : vrshlq_s16(h2, vdupq_n_s16(i16(-sh - 1)));
                     vst1q_s16(D + i, vmlsq_s16(sv, q, vP));
                 }
             };
