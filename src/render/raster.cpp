@@ -199,8 +199,21 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         for (size_t i = 0; i < sp.size(); i++) {
             const Pt &A = sp[i], &B = sp[i + 1 < sp.size() ? i + 1 : 0];
             sa += A.x * B.y - B.x * A.y;
-            double dy = fmin_i(std::fabs(B.y - A.y), double(y1 - y0));
-            double dx = fmin_i(std::fabs(B.x - A.x), double(W));
+            // Cells come only from the part of the edge within the window's rows, with x pinned to [0, W]
+            // (huge shapes whose edges mostly lie off the window are cheap in sparse mode).
+            double ay = A.y, by = B.y, ax = A.x, bx = B.x;
+            if (!(std::isfinite(ax) && std::isfinite(ay) && std::isfinite(bx) && std::isfinite(by))) continue;
+            if (fmax_i(ay, by) <= double(y0) || fmin_i(ay, by) >= double(y1)) continue;
+            if (ay != by) {
+                const double ylo = double(y0), yhi = double(y1);
+                auto at = [&](double yy) { return ax + (bx - ax) * ((yy - ay) / (by - ay)); };
+                double cax = ax, cay = ay, cbx = bx, cby = by;
+                if (cay < ylo) { cax = at(ylo); cay = ylo; } else if (cay > yhi) { cax = at(yhi); cay = yhi; }
+                if (cby < ylo) { cbx = at(ylo); cby = ylo; } else if (cby > yhi) { cbx = at(yhi); cby = yhi; }
+                ax = cax; ay = cay; bx = cbx; by = cby;
+            }
+            double dy = std::fabs(by - ay);
+            double dx = std::fabs(std::clamp(bx, 0.0, double(W)) - std::clamp(ax, 0.0, double(W)));
             if (std::isfinite(dx) && std::isfinite(dy)) est += 2 * (dx + dy) + 2;
         }
         if (std::isfinite(sa)) abs_area += std::fabs(sa) / 2;
