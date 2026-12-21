@@ -151,15 +151,35 @@ struct NodeKeyHash {
 struct Graph {
     std::vector<Node> nodes;
     std::vector<u64> deps;  // stack slots (bit i = slot i, slots ≥ 63 share bit 63) each node depends on
-    std::unordered_map<NodeKey, u32, NodeKeyHash> memo;
+    // Hash-consing table: open addressing, linear probing, node ids (UINT32_MAX = empty), at most half full.
+    std::vector<u32> memo;
+    size_t memo_n = 0;
 
     u32 add(Op op, Ty ty, u32 a = 0, u32 b = 0, u32 c = 0, double k = 0) {
         if (commutative(op) && a > b) std::swap(a, b);
         u64 kb;
         std::memcpy(&kb, &k, 8);
         NodeKey key{op, a, b, c, kb};
-        auto it = memo.find(key);
-        if (it != memo.end()) return it->second;
+        if (2 * (memo_n + 1) > memo.size()) {
+            std::vector<u32> old(std::max<size_t>(1024, memo.size() * 2), UINT32_MAX);
+            old.swap(memo);
+            for (u32 id : old)
+                if (id != UINT32_MAX) {
+                    const Node &q = nodes[id];
+                    u64 qb;
+                    std::memcpy(&qb, &q.k, 8);
+                    size_t h = slot_of(NodeKey{q.op, q.a, q.b, q.c, qb});
+                    while (memo[h] != UINT32_MAX) h = (h + 1) & (memo.size() - 1);
+                    memo[h] = id;
+                }
+        }
+        size_t h = slot_of(key);
+        for (; memo[h] != UINT32_MAX; h = (h + 1) & (memo.size() - 1)) {
+            const Node &q = nodes[memo[h]];
+            u64 qb;
+            std::memcpy(&qb, &q.k, 8);
+            if (q.op == op && q.a == a && q.b == b && q.c == c && qb == kb) return memo[h];
+        }
         u32 id = u32(nodes.size());
         nodes.push_back({op, ty, a, b, c, k});
         u64 dp = 0;
@@ -171,8 +191,16 @@ struct Graph {
             if (ar >= 3) dp |= deps[c];
         }
         deps.push_back(dp);
-        memo.emplace(key, id);
+        memo[h] = id;
+        memo_n++;
         return id;
+    }
+    size_t slot_of(const NodeKey &key) const {
+        u64 x = NodeKeyHash{}(key);
+        x ^= x >> 31;
+        x *= 0xBF58476D1CE4E5B9ull;
+        x ^= x >> 29;
+        return size_t(x) & (memo.size() - 1);
     }
     u32 cnst(double v, Ty ty) { return add(Op::Const, ty, 0, 0, 0, v); }
     u32 slot(int i) { return add(Op::Slot, Ty::Real, 0, 0, 0, double(i)); }
@@ -492,6 +520,13 @@ struct Gen {
     u16 next = 0;
     std::unordered_map<u64, u16> *pool;  // constant bits → pool index
     std::vector<double> *pool_vals;
+    // Per-node scratch for collect/emit, valid where the stamp matches the current call (no clearing per call).
+    std::vector<u32> seen_at, made_at, last_at, last_i;
+    u32 stamp = 0;
+    void scratch(size_t n) {
+        if (seen_at.size() < n) { seen_at.resize(n, 0); made_at.resize(n, 0); last_at.resize(n, 0); last_i.resize(n, 0); }
+        stamp++;
+    }
 
     u16 alloc() {
         if (!free_regs.empty()) { u16 r = free_regs.back(); free_regs.pop_back(); return r; }
@@ -516,38 +551,49 @@ struct Gen {
 
     void collect(const std::vector<u32> &roots, std::vector<u32> &order) {
         std::vector<u32> stack(roots.begin(), roots.end());
-        std::unordered_map<u32, bool> seen;
         while (!stack.empty()) {
             u32 n = stack.back();
             stack.pop_back();
             const Node &nd = g.nodes[n];
-            if (nd.op == Op::Const || nd.op == Op::Slot || reg_of.count(n) || seen.count(n)) continue;
-            seen.emplace(n, true);
+            if (nd.op == Op::Const || nd.op == Op::Slot || seen_at[n] == stamp || reg_of.count(n)) continue;
+            seen_at[n] = stamp;
             order.push_back(n);
             int ar = arity(nd.op);
             stack.push_back(nd.a);
             if (ar >= 2) stack.push_back(nd.b);
             if (ar >= 3) stack.push_back(nd.c);
         }
-        std::sort(order.begin(), order.end());  // children have smaller ids than parents
+        // Ascending ids (children have smaller ids than parents): a scan of the stamps when they are dense.
+        if (!order.empty()) {
+            auto [mn, mx] = std::minmax_element(order.begin(), order.end());
+            const u32 lo = *mn, hi = *mx;
+            if (u64(hi - lo) < u64(order.size()) * 8) {
+                size_t k = 0;
+                for (u32 n = lo; n <= hi; n++)
+                    if (seen_at[n] == stamp) order[k++] = n;
+            } else {
+                std::sort(order.begin(), order.end());
+            }
+        }
     }
 
     // Emits code for `roots`; roots and `live_after` keep their registers.
     void emit(const std::vector<u32> &roots, std::vector<Instr> &code, const std::vector<u32> &live_after) {
         std::vector<u32> order;
+        scratch(g.nodes.size());
         collect(roots, order);
-        std::unordered_map<u32, size_t> last;  // last use (instruction index) of values created here
-        std::unordered_map<u32, bool> created;
-        for (u32 n : order) created.emplace(n, true);
+        // last use (instruction index) of each operand; created: values computed here
+        auto set_last = [&](u32 o, size_t i) { last_at[o] = stamp; last_i[o] = u32(i); };
+        for (u32 n : order) made_at[n] = stamp;
         for (size_t i = 0; i < order.size(); i++) {
             const Node &nd = g.nodes[order[i]];
             int ar = arity(nd.op);
-            last[nd.a] = i;
-            if (ar >= 2) last[nd.b] = i;
-            if (ar >= 3) last[nd.c] = i;
+            set_last(nd.a, i);
+            if (ar >= 2) set_last(nd.b, i);
+            if (ar >= 3) set_last(nd.c, i);
         }
-        for (u32 r : roots) last.erase(r);
-        for (u32 r : live_after) last.erase(r);
+        for (u32 r : roots) last_at[r] = 0;
+        for (u32 r : live_after) last_at[r] = 0;
         for (size_t i = 0; i < order.size(); i++) {
             u32 n = order[i];
             const Node &nd = g.nodes[n];
@@ -560,11 +606,10 @@ struct Gen {
             for (int k = 0; k < ar; k++) {
                 u32 o = ops[k];
                 if (k > 0 && (o == ops[0] || (k == 2 && o == ops[1]))) continue;
-                auto it = last.find(o);
-                if (it == last.end() || it->second != i || !created.count(o)) continue;
+                if (last_at[o] != stamp || last_i[o] != u32(i) || made_at[o] != stamp) continue;
                 free_regs.push_back(reg_of.at(o));
                 reg_of.erase(o);
-                last.erase(it);
+                last_at[o] = 0;
             }
             if (ar == 2 && commutative(nd.op) && g.nodes[nd.a].op == Op::Const && g.nodes[nd.b].op != Op::Const)
                 std::swap(in.a, in.b), std::swap(ops[0], ops[1]);
