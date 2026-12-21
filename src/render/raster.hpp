@@ -69,7 +69,7 @@ struct Canvas {
     void paint_shader(const SpanMask &m, const Shader &sh, float alpha, const SpanMask *clip);
     // dst = dst·(1 − α·cov·clip) + color·α·cov·clip.
     void paint(const SpanMask &m, const float color[3], float alpha, const SpanMask *clip);
-    void to_rgb8(std::vector<u8> &out);
+    void to_rgb8(std::vector<u8, NoInit<u8>> &out);
     void flush();
     // Per-pixel colours for the window [x0, x0+w) × [y0, y0+h); pixels with valid == 0 are left untouched.
     void paint_image(int x0, int y0, int w, int h, const float *rgb, const u8 *valid, const SpanMask *clip);

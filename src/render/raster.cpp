@@ -450,18 +450,26 @@ Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)
         // it is safe while the canvas is being painted.
         static const bool no_prefault = getenv("PARROCHA_NOPREFAULT") != nullptr;
         const size_t bytes = rgb.size() * sizeof(float);
-        if (!no_prefault && bytes >= (size_t(4) << 20)) {
+        // Large canvases (zoomed views) are skipped: most of their rows stay deferred, and populating them all only
+        // competes with drawing for memory bandwidth (pergamino at 4000 px: 42 → 27 ms).
+        if (!no_prefault && bytes >= (size_t(4) << 20) && bytes <= (size_t(32) << 20)) {
             const uintptr_t pg = 4096, b0 = (reinterpret_cast<uintptr_t>(rgb.data()) + pg - 1) & ~(pg - 1);
             const uintptr_t b1 = (reinterpret_cast<uintptr_t>(rgb.data()) + bytes) & ~(pg - 1);
             const int nth = int(std::min<unsigned>(4, std::max(1u, cpu_count() / 2)));
+            // One launcher thread starts the others: creating a thread takes the address-space lock, which running
+            // populate calls hold, so spawning them all here would stall the caller for milliseconds.
             if (b1 > b0)
-                for (int t = 0; t < nth; t++) {
-                    uintptr_t a = b0 + ((b1 - b0) / pg * size_t(t) / size_t(nth)) * pg, b = b0 + ((b1 - b0) / pg * size_t(t + 1) / size_t(nth)) * pg;
-                    prefault_.emplace_back([a, b] {
+                prefault_.emplace_back([b0, b1, nth] {
+                    auto run = [](uintptr_t a, uintptr_t b) {
                         for (uintptr_t p = a; p < b; p += (uintptr_t(1) << 20))
                             madvise(reinterpret_cast<void *>(p), std::min<uintptr_t>(uintptr_t(1) << 20, b - p), MADV_POPULATE_WRITE);
-                    });
-                }
+                    };
+                    auto part = [&](int t) { return b0 + ((b1 - b0) / pg * size_t(t) / size_t(nth)) * pg; };
+                    std::vector<std::thread> more;
+                    for (int t = 1; t < nth; t++) more.emplace_back(run, part(t), part(t + 1));
+                    run(part(0), part(1));
+                    for (auto &th : more) th.join();
+                });
         }
 #endif
     }
@@ -868,7 +876,7 @@ void Canvas::flush() {
     }
 }
 
-void Canvas::to_rgb8(std::vector<u8> &out) {
+void Canvas::to_rgb8(std::vector<u8, NoInit<u8>> &out) {
     if (!q_.empty()) drain();
     // Deferred runs convert straight from their colour (never touching the float rows under them); rows in
     // parallel when the canvas is large.
