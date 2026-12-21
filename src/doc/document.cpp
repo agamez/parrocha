@@ -1175,7 +1175,17 @@ Result<bool> Document::build_tree_index() {
                     end = std::min<u64>(nx, src.n);
                 const char *b = reinterpret_cast<const char *>(src.p + at);
                 size_t len = size_t(end - at);
-                if (!memmem(b, len, "/Kids", 5) && !memmem(b, len, "/Type", 5) && !memchr(b, '#', len)) continue;
+                // One pass, stopping at the first hit (page-tree dicts usually start with such a key): the same
+                // test as memmem("/Kids") || memmem("/Type") || memchr('#'), without three calls per small object.
+                bool hit = false;
+                for (size_t k = 0; k < len; k++) {
+                    const char c = b[k];
+                    if (c == '#') { hit = true; break; }
+                    if (c == '/' && k + 5 <= len &&
+                        ((b[k + 1] == 'K' && b[k + 2] == 'i' && b[k + 3] == 'd' && b[k + 4] == 's') ||
+                         (b[k + 1] == 'T' && b[k + 2] == 'y' && b[k + 3] == 'p' && b[k + 4] == 'e'))) { hit = true; break; }
+                }
+                if (!hit) continue;
             }
             record(w, num, src, size_t(at), ni);
         }
