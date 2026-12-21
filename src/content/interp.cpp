@@ -272,10 +272,10 @@ struct Stroker {
         for (const Pt &x : p)
             if (q.empty() || x.x != q.back().x || x.y != q.back().y) q.push_back(x);
         if (closed && q.size() > 2 && q.front().x == q.back().x && q.front().y == q.back().y) q.pop_back();
-        if (q.size() == 1) {  // a dot
-            if (st.cap == 1) circle(q[0]);
-            else if (st.cap == 2) poly({{q[0].x - hw, q[0].y - hw}, {q[0].x + hw, q[0].y - hw},
-                                        {q[0].x + hw, q[0].y + hw}, {q[0].x - hw, q[0].y + hw}});
+        if (q.size() == 1) {
+            // Degenerate (two or more points at one place, or a closed single point): only a round cap paints it,
+            // as a dot (ISO 32000 8.5.3.2: square and butt caps paint nothing; a lone moveto never paints).
+            if (st.cap == 1 && (p.size() >= 2 || closed)) circle(q[0]);
             return;
         }
         size_t n = q.size();
@@ -3534,6 +3534,7 @@ private:
 
     u64 ft_n_ = 0, ft_cyc_ = 0, ft_pts_ = 0;
     void flush_text() {
+        flush_dots();
         if (!tb_.active) return;
         tb_.active = false;
         if (tb_.polys.pts.empty()) return;
@@ -3624,6 +3625,7 @@ private:
     void stroke() {
         if (oc_hidden_) return;
         if (rec_) { rec_stroke(); return; }
+        if (dot_stroke()) return;
         flush_text();
         stats.strokes++;
         if (g().stroke_pattern && g().stroke_pat.is(Kind::Null)) { stats.skipped++; return; }
@@ -3697,15 +3699,92 @@ private:
     const bool no_hair_ = getenv("PARROCHA_NOHAIR") != nullptr;
     void hairline_area(const Polys &user, const std::vector<bool> &closed, const Mat &m, double w, float alpha,
                        bool dashing, const std::vector<double> &dash, double total, const StrokeStyle &ss) {
-        (void)ss;
         alpha = hair_alpha(alpha, dashing, dash, total);
-        std::optional<SpanMask> mk = hair_mask(user, closed, m, w, cv_.w, cv_.h, hair_acc_, hair_touch_);
+        std::optional<SpanMask> mk = hair_mask(user, closed, m, w, ss.cap == 1, cv_.w, cv_.h, hair_acc_, hair_touch_);
         if (!mk) return;
         if (painter_) {
             std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
             defer([this, mk = std::move(*mk), c, alpha, clip = g().clip] { cv_.paint(mk, c.data(), alpha, clip.get()); });
         } else {
             cv_.paint(*mk, g().stroke, alpha, g().clip.get());
+        }
+    }
+    // ---- dot batches (LOD): a run of hairline strokes made only of round-capped degenerate subpaths (dots: a
+    // point stroked with a round cap paints a disc) with the same colour, alpha and clip is one coverage buffer,
+    // each dot its disc's ink area in the pixel it sits in, capped at 1 per pixel and painted once when anything
+    // else comes (flush_text). One mask per stroke costs ~0.3 us; a drawing can hold tens of millions of dots.
+    // PARROCHA_NODOTS paints each stroke on its own (hairline_area).
+    const bool no_dots_ = getenv("PARROCHA_NODOTS") != nullptr;
+    struct DotBatch {
+        bool active = false;
+        float col[3] = {0, 0, 0};
+        float alpha = 1;
+        std::shared_ptr<SpanMask> clip;  // held: a freed clip's address cannot come back as a false match
+        std::vector<u32> touch;
+    } db_;
+    bool dot_stroke() {
+        const GState &G = g();
+        if (no_dots_ || no_hair_ || G.ss.cap != 1 || G.stroke_pattern || G.bm || !G.ss.dash.empty()) return false;
+        const Mat &m = G.ctm;
+        const double ex = m.expansion();
+        if (!(ex > 0) || !std::isfinite(ex)) return false;
+        const double w = G.ss.width > 0 ? G.ss.width : 1.0 / ex;
+        if (!(w * ex < 0.25)) return false;
+        // Every subpath one point (moveto, then linetos to the same point and/or closepath); a lone moveto paints
+        // nothing. Anything else, curves included, takes the general path.
+        const std::vector<Verb> &vb = path_.verbs;
+        const std::vector<Pt> &pt = path_.pts;
+        if (vb.empty() || vb[0] != Verb::Move) return false;
+        size_t k = 0;
+        for (Verb v : vb) {
+            if (v == Verb::Move) k++;
+            else if (v == Verb::Line) {
+                if (pt[k].x != pt[k - 1].x || pt[k].y != pt[k - 1].y) return false;
+                k++;
+            } else if (v != Verb::Close) return false;
+        }
+        if (tb_.active) flush_text();  // text queued before these dots paints first (the batch is empty then)
+        const bool same = db_.active && db_.alpha == G.sa && db_.clip == G.clip && db_.col[0] == G.stroke[0] &&
+                          db_.col[1] == G.stroke[1] && db_.col[2] == G.stroke[2];
+        if (!same) {
+            flush_dots();
+            db_.active = true;
+            std::copy_n(G.stroke, 3, db_.col);
+            db_.alpha = G.sa;
+            db_.clip = G.clip;
+        }
+        stats.strokes++;
+        const int W = cv_.w, H = cv_.h;
+        if (hair_acc_.size() != size_t(W) * size_t(H)) hair_acc_.assign(size_t(W) * size_t(H), 0.f);
+        const float area = float(PI * (w / 2) * (w / 2) * std::fabs(m.det()));
+        k = 0;
+        for (size_t i = 0; i < vb.size(); i++) {
+            if (vb[i] != Verb::Move) {
+                if (vb[i] == Verb::Line) k++;
+                continue;
+            }
+            const size_t at = k++;
+            if (i + 1 == vb.size() || vb[i + 1] == Verb::Move) continue;  // a lone moveto
+            const Pt c = m.apply(pt[at]);
+            if (!(c.x >= 0 && c.x < W && c.y >= 0 && c.y < H)) continue;
+            const size_t idx = size_t(std::min(H - 1, int(c.y))) * size_t(W) + size_t(std::min(W - 1, int(c.x)));
+            if (hair_acc_[idx] == 0.f) db_.touch.push_back(u32(idx));
+            hair_acc_[idx] += area;
+        }
+        return true;
+    }
+    void flush_dots() {
+        if (!db_.active) return;
+        db_.active = false;
+        std::shared_ptr<SpanMask> clip = std::move(db_.clip);
+        if (db_.touch.empty()) return;
+        SpanMask mk = touch_mask(db_.touch, hair_acc_, cv_.w);
+        db_.touch.clear();
+        if (painter_) {
+            std::array<float, 3> c{db_.col[0], db_.col[1], db_.col[2]};
+            defer([this, mk = std::move(mk), c, a = db_.alpha, clip = std::move(clip)] { cv_.paint(mk, c.data(), a, clip.get()); });
+        } else {
+            cv_.paint(mk, db_.col, db_.alpha, clip.get());
         }
     }
     // Dashed thin strokes: the dash duty cycle as alpha (dash LOD at this scale).
@@ -3717,12 +3796,19 @@ private:
         return g().sa * float(total > 0 ? on / total : 1);
     }
     // The hairline coverage of a flattened path: each segment's ink area spread over the pixels it crosses, capped
-    // at 1 per pixel (acc: W·H zeros, left zeroed; touch: scratch). Nothing when no pixel is touched.
+    // at 1 per pixel (acc: W·H zeros, left zeroed; touch: scratch). Nothing when no pixel is touched. With round
+    // caps a degenerate subpath (see Stroker::polyline) is a dot: its disc's ink area in the pixel it sits in.
     static std::optional<SpanMask> hair_mask(const Polys &user, const std::vector<bool> &closed, const Mat &m, double w,
-                                             int W, int H, std::vector<float> &acc, std::vector<u32> &touch) {
-        auto segs = [&](auto &&dep) {
+                                             bool round, int W, int H, std::vector<float> &acc, std::vector<u32> &touch) {
+        auto segs = [&](auto &&dep, auto &&dot) {
             for (size_t i = 0; i < user.subpaths(); i++) {
                 auto sp = user.sub(i);
+                size_t q = 1;
+                while (q < sp.size() && sp[q].x == sp[0].x && sp[q].y == sp[0].y) q++;
+                if (q == sp.size()) {  // one place: its segments have no length
+                    if (round && (sp.size() >= 2 || closed[i])) dot(sp[0]);
+                    continue;
+                }
                 for (size_t q = 0; q + 1 < sp.size(); q++) dep(sp[q], sp[q + 1]);
                 if (closed[i] && sp.size() > 2) dep(sp.back(), sp.front());
             }
@@ -3731,14 +3817,15 @@ private:
     }
     // The same for a path, flattened on the fly (each band walks it; nothing is stored): the segments
     // hair_mask(flatten(p, identity, tol)) would see, in the same order.
-    static std::optional<SpanMask> hair_mask_path(const Path &p, double tol, const Mat &m, double w, int W, int H,
-                                                  std::vector<float> &acc, std::vector<u32> &touch) {
-        auto segs = [&](auto &&dep) {
+    static std::optional<SpanMask> hair_mask_path(const Path &p, double tol, const Mat &m, double w, bool round, int W,
+                                                  int H, std::vector<float> &acc, std::vector<u32> &touch) {
+        auto segs = [&](auto &&dep, auto &&dot) {
             Pt first{}, prev{};
             size_t cnt = 0;
-            bool cl = false, moved = false;
+            bool cl = false, moved = false, same = true;
             auto endsub = [&] {
                 if (cl && cnt > 2) dep(prev, first);
+                if (same && round && (cnt >= 2 || cl)) dot(first);
             };
             flatten_visit(
                 p, Mat{}, tol,
@@ -3748,9 +3835,11 @@ private:
                     cnt = 1;
                     cl = false;
                     moved = true;
+                    same = true;
                 },
                 [&](Pt q) {
                     if (cnt == 0) { first = prev = q; cnt = 1; return; }
+                    if (q.x != first.x || q.y != first.y) same = false;
                     dep(prev, q);
                     prev = q;
                     cnt++;
@@ -3806,6 +3895,17 @@ private:
                 else { iy += sy; tmy += tdy; if (iy < 0 || iy >= H) break; }
             }
         };
+        // A round dot: the disc's ink area, in the pixel holding its centre.
+        const float dot_area = float(PI * (w / 2) * (w / 2) * det);
+        auto dot = [&](Pt uc, int ylo, int yhi, std::vector<u32> &touch) {
+            const Pt c = m.apply(uc);
+            if (!(c.x >= 0 && c.x < W && c.y >= 0 && c.y < H)) return;
+            const int ix = std::min(W - 1, int(c.x)), iy = std::min(H - 1, int(c.y));
+            if (iy < ylo || iy >= yhi) return;
+            const size_t idx = size_t(iy) * size_t(W) + size_t(ix);
+            if (acc[idx] == 0.f) touch.push_back(u32(idx));
+            acc[idx] += dot_area;
+        };
         // Big paths: row bands in parallel. Each band walks every segment in order but deposits only in its own
         // rows, so every pixel adds the same terms in the same order as one pass would.
         const int nb = npts >= (size_t(1) << 16) && H >= 64 ? int(std::clamp(cpu_count(), 1u, 16u)) : 1;
@@ -3816,7 +3916,7 @@ private:
             const int ylo = int(i64(H) * k / nb), yhi = int(i64(H) * (k + 1) / nb);
             std::vector<u32> &tc = nb == 1 ? touch : touches[size_t(k)];
             tc.clear();
-            segs([&](Pt ua, Pt ub) { deposit(ua, ub, ylo, yhi, tc); });
+            segs([&](Pt ua, Pt ub) { deposit(ua, ub, ylo, yhi, tc); }, [&](Pt uc) { dot(uc, ylo, yhi, tc); });
             if (tc.empty()) return;
             any[size_t(k)] = 1;
             masks[size_t(k)] = touch_mask(tc, acc, W);
@@ -3925,7 +4025,8 @@ private:
         }
         const double tl = tol() / ex;
         const int W = cv_.w, H = cv_.h;
-        auto task = std::make_shared<std::packaged_task<std::optional<SpanMask>()>>([p = std::move(p), m, w, tl, W, H] {
+        const bool round = g().ss.cap == 1;
+        auto task = std::make_shared<std::packaged_task<std::optional<SpanMask>()>>([p = std::move(p), m, w, tl, W, H, round] {
             Polys user;
             std::vector<bool> closed;
             static const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
@@ -3933,10 +4034,10 @@ private:
             thread_local std::vector<float> acc;
             thread_local std::vector<u32> touch;
             std::optional<SpanMask> r;
-            if (p.pts.size() >= (size_t(1) << 16)) r = hair_mask_path(p, tl, m, w, W, H, acc, touch);
+            if (p.pts.size() >= (size_t(1) << 16)) r = hair_mask_path(p, tl, m, w, round, W, H, acc, touch);
             else {
                 flatten(p, Mat{}, tl, user, &closed);
-                r = hair_mask(user, closed, m, w, W, H, acc, touch);
+                r = hair_mask(user, closed, m, w, round, W, H, acc, touch);
             }
             if (tr) fprintf(stderr, "hair job: %zu path pts, %.4fs\n", p.pts.size(), now() - t0);
             return r;
