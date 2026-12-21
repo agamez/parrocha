@@ -2940,7 +2940,7 @@ private:
                     if (nx == 1 && ny == 1) {
                         double a = 0;
                         for (size_t i = 0; i < sp.size(); i++) {
-                            const Pt &A = sp[i], &B = sp[(i + 1) % sp.size()];
+                            const Pt &A = sp[i], &B = sp[i + 1 < sp.size() ? i + 1 : 0];
                             a += A.x * B.y - B.x * A.y;
                         }
                         cov[0][0] += std::fabs(a) * 0.5;

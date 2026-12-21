@@ -27,6 +27,9 @@ struct Acc {
     std::vector<float> dense;  // dense mode: (W + 2) × h; used when the path touches many pixels
     size_t stride = 0;
     float *dp = nullptr;  // dense rows [y0, y0 + h) (dense.data() or a band of another Acc's buffer)
+    // Optional run buffer beside dp (same layout): a constant c over cells [a, b) of a row is dd[a] += c,
+    // dd[b] -= c; the cell values are then dp[x] + (prefix sum of dd up to x). Long shallow edges cost O(1)/row.
+    float *ddp = nullptr;
 
     void put(int y, int x, double d) {
         if (stride) {
@@ -104,7 +107,13 @@ struct Acc {
                 } else {
                     double a1 = s * (1.5 - x0fr);
                     put(y, x0i + 1, d * (a1 - a0));
-                    for (int xi = x0i + 2; xi < x1i - 1; xi++) put(y, xi, d * s);
+                    if (ddp && x1i - x0i > 10) {
+                        float *dr = ddp + size_t(y) * stride;
+                        dr[x0i + 2] += float(d * s);
+                        dr[x1i - 1] -= float(d * s);
+                    } else {
+                        for (int xi = x0i + 2; xi < x1i - 1; xi++) put(y, xi, d * s);
+                    }
                     double a2 = a1 + double(x1i - x0i - 3) * s;
                     put(y, x1i - 1, d * (1 - a2 - am));
                 }
@@ -188,7 +197,7 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         auto sp = p.sub(s);
         double sa = 0;
         for (size_t i = 0; i < sp.size(); i++) {
-            const Pt &A = sp[i], &B = sp[(i + 1) % sp.size()];
+            const Pt &A = sp[i], &B = sp[i + 1 < sp.size() ? i + 1 : 0];
             sa += A.x * B.y - B.x * A.y;
             double dy = fmin_i(std::fabs(B.y - A.y), double(y1 - y0));
             double dx = fmin_i(std::fabs(B.x - A.x), double(W));
@@ -213,7 +222,15 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         acc.stride = size_t(W) + 2;
         acc.dense.assign(acc.stride * size_t(y1 - y0), 0.f);
         acc.dp = acc.dense.data();
-    } else {
+    }
+    // Big dense paths also get the run buffer (its zeroing is not worth it for small ones).
+    static const bool norun = getenv("PARROCHA_NORUNBUF") != nullptr;
+    std::vector<float> runbuf;
+    if (acc.stride && est > 2e6 && !norun) {
+        runbuf.assign(acc.stride * size_t(y1 - y0), 0.f);
+        acc.ddp = runbuf.data();
+    }
+    if (!acc.stride) {
         acc.cells.reserve(size_t(est));
         acc.row_of.reserve(size_t(est));
     }
@@ -222,7 +239,7 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
             auto sp = p.sub(s);
             if (sp.size() < 2) continue;
             for (size_t i = 0; i < sp.size(); i++) {
-                const Pt &A = sp[i], &B = sp[(i + 1) % sp.size()];  // implicit close
+                const Pt &A = sp[i], &B = sp[i + 1 < sp.size() ? i + 1 : 0];  // implicit close
                 if (std::isfinite(A.x) && std::isfinite(A.y) && std::isfinite(B.x) && std::isfinite(B.y))
                     a.line(A.x, A.y, B.x, B.y);
             }
@@ -247,6 +264,7 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
             for (int k; (k = next.fetch_add(1)) < nb;) {
                 int ya = int(i64(y1 - y0) * k / nb), yb = int(i64(y1 - y0) * (k + 1) / nb);
                 Acc b{y0 + ya, yb - ya, double(W), {}, {}, {}, acc.stride, acc.dense.data() + size_t(ya) * acc.stride};
+                if (acc.ddp) b.ddp = acc.ddp + size_t(ya) * acc.stride;
                 walk(b);
             }
         });
@@ -264,9 +282,11 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         u64 covered = 0, unit = 0, over = 0;
         for (int r = 0; r < h; r++) {
             const float *row = acc.dense.data() + size_t(r) * acc.stride;
-            double sum = 0;
+            const float *rr = acc.ddp ? acc.ddp + size_t(r) * acc.stride : nullptr;
+            double sum = 0, run = 0;
             for (i32 x = 0; x < W; x++) {
-                sum += row[x];
+                if (rr) run += rr[x];
+                sum += row[x] + run;
                 double a = std::fabs(sum);
                 if (a < 0.01) continue;
                 covered++;
@@ -289,9 +309,11 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
             u32 first = u32(m.spans.size());
             m.row[size_t(r)] = first;
             const float *row = acc.dense.data() + size_t(r) * acc.stride;
-            double sum = 0;
+            const float *rr = acc.ddp ? acc.ddp + size_t(r) * acc.stride : nullptr;
+            double sum = 0, run = 0;
             for (i32 x = 0; x < W; x++) {
-                sum += row[x];
+                if (rr) run += rr[x];
+                sum += row[x] + run;
                 float a = apply_rule(sum, rule);
                 if (a <= 0.f) continue;
                 if (m.spans.size() > first && m.spans.back().x1 == x && m.spans.back().a == a) m.spans.back().x1 = x + 1;
