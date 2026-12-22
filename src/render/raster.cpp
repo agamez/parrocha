@@ -581,6 +581,175 @@ void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], f
     }
 }
 
+void Canvas::paint_dust(const DustRec *recs, size_t n, const float col[3], float ga, const SpanMask *clip) {
+    static const bool nopaint = getenv("PARROCHA_NOPAINT") != nullptr;
+    if (nopaint || n == 0) return;
+    static const bool nomerge = getenv("PARROCHA_NOSOLIDMERGE") != nullptr;
+    static const bool nodefblend = getenv("PARROCHA_NODEFBLEND") != nullptr;
+    if (!q_.empty()) drain();
+    const bool has_alpha = !alpha.empty();
+    const float c0 = col[0], c1 = col[1], c2 = col[2];
+    float *const rgbp = rgb.data();
+    for (size_t ri = 0; ri < n; ri++) {
+        const DustRec &r = recs[ri];
+        const double bx1 = r.x0 + r.b, by1 = r.y0 + r.b;
+        const int ix0 = int(std::floor(r.x0)), iy0 = int(std::floor(r.y0));
+        for (int yy = iy0; yy <= iy0 + 1; yy++) {
+            const double oy = std::min(by1, double(yy + 1)) - std::max(r.y0, double(yy));
+            if (oy <= 0 || yy < 0 || yy >= h) continue;
+            const bool row_in_clip = !clip || (yy >= clip->y0 && yy < clip->y0 + clip->h);
+            std::span<const Span> csp;
+            if (clip && row_in_clip) csp = clip->at_row(yy);
+            Span sp[2];
+            int ns = 0;
+            for (int xx = ix0; xx <= ix0 + 1; xx++) {
+                const double ox = std::min(bx1, double(xx + 1)) - std::max(r.x0, double(xx));
+                if (ox <= 0 || xx < 0 || xx >= w) continue;
+                float cov = float(std::min(1.0, ox * oy * r.inv));
+                if (clip) {
+                    if (!row_in_clip) continue;
+                    float ca = 0;
+                    for (const Span &cs : csp)
+                        if (xx >= cs.x0 && xx < cs.x1) { ca = cs.a; break; }
+                    cov *= ca;
+                }
+                if (cov > 0) sp[ns++] = Span{xx, xx + 1, cov};
+            }
+            if (!ns) continue;
+            Deferred &d = def_[size_t(yy)];
+            float *const rowp = rgbp + size_t(yy) * size_t(w) * 3;
+            float *const rowal = has_alpha ? alpha.data() + size_t(yy) * size_t(w) : nullptr;
+            for (int k = 0; k < ns; k++) {
+                Span s = sp[k];
+                float c = s.a * ga;
+                if (c >= SOLID && !nomerge)
+                    while (k + 1 < ns && sp[k + 1].x0 == s.x1 && sp[k + 1].a * ga >= SOLID) s.x1 = sp[++k].x1;
+                if (c >= SOLID && s.x1 - s.x0 >= 2) {
+                    if (d.x1 > d.x0) {
+                        materialize(yy, d.x0, s.x0);
+                        materialize(yy, s.x1, d.x1);
+                    }
+                    d.x0 = s.x0;
+                    d.x1 = s.x1;
+                    d.c[0] = c0;
+                    d.c[1] = c1;
+                    d.c[2] = c2;
+                    continue;
+                }
+                if (!nodefblend && !has_alpha && d.x1 > d.x0 && s.x0 <= d.x0 && s.x1 >= d.x1) {
+                    for (i32 x = s.x0; x < d.x0; x++) {
+                        float *q = rowp + size_t(x) * 3;
+                        q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
+                    }
+                    for (i32 x = d.x1; x < s.x1; x++) {
+                        float *q = rowp + size_t(x) * 3;
+                        q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
+                    }
+                    d.c[0] += (c0 - d.c[0]) * c;
+                    d.c[1] += (c1 - d.c[1]) * c;
+                    d.c[2] += (c2 - d.c[2]) * c;
+                    continue;
+                }
+                if (d.x1 > d.x0 && s.x0 < d.x1 && s.x1 > d.x0) {
+                    i32 oa = std::max(s.x0, d.x0), ob = std::min(s.x1, d.x1);
+                    materialize(yy, oa, ob);
+                    if (oa - d.x0 >= d.x1 - ob) {
+                        materialize(yy, ob, d.x1);
+                        d.x1 = oa;
+                    } else {
+                        materialize(yy, d.x0, oa);
+                        d.x0 = ob;
+                    }
+                }
+                float *p = rowp + size_t(s.x0) * 3;
+                if (has_alpha) {
+                    for (i32 x = s.x0; x < s.x1; x++) rowal[x] += (1.f - rowal[x]) * c;
+                }
+                if (c >= SOLID) {
+                    for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+                        p[0] = c0; p[1] = c1; p[2] = c2;
+                    }
+                } else {
+                    for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+                        p[0] += (c0 - p[0]) * c;
+                        p[1] += (c1 - p[1]) * c;
+                        p[2] += (c2 - p[2]) * c;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void Canvas::paint_dust_spans(const DustSpan *spans, size_t n, const float col[3], float ga) {
+    static const bool nopaint = getenv("PARROCHA_NOPAINT") != nullptr;
+    if (nopaint || n == 0) return;
+    static const bool nodefblend = getenv("PARROCHA_NODEFBLEND") != nullptr;
+    if (!q_.empty()) drain();
+    const bool has_alpha = !alpha.empty();
+    const float c0 = col[0], c1 = col[1], c2 = col[2];
+    float *const rgbp = rgb.data();
+    for (size_t i = 0; i < n; i++) {
+        const DustSpan &ds = spans[i];
+        const i32 y = ds.y;
+        if (y < 0 || y >= h) continue;
+        const float c = ds.a * ga;
+        Deferred &d = def_[size_t(y)];
+        float *const rowp = rgbp + size_t(y) * size_t(w) * 3;
+        if (c >= SOLID && ds.x1 - ds.x0 >= 2) {
+            if (d.x1 > d.x0) {
+                materialize(y, d.x0, ds.x0);
+                materialize(y, ds.x1, d.x1);
+            }
+            d.x0 = ds.x0;
+            d.x1 = ds.x1;
+            d.c[0] = c0; d.c[1] = c1; d.c[2] = c2;
+            continue;
+        }
+        if (!nodefblend && !has_alpha && d.x1 > d.x0 && ds.x0 <= d.x0 && ds.x1 >= d.x1) {
+            for (i32 x = ds.x0; x < d.x0; x++) {
+                float *q = rowp + size_t(x) * 3;
+                q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
+            }
+            for (i32 x = d.x1; x < ds.x1; x++) {
+                float *q = rowp + size_t(x) * 3;
+                q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
+            }
+            d.c[0] += (c0 - d.c[0]) * c;
+            d.c[1] += (c1 - d.c[1]) * c;
+            d.c[2] += (c2 - d.c[2]) * c;
+            continue;
+        }
+        if (d.x1 > d.x0 && ds.x0 < d.x1 && ds.x1 > d.x0) {
+            i32 oa = std::max(ds.x0, d.x0), ob = std::min(ds.x1, d.x1);
+            materialize(y, oa, ob);
+            if (oa - d.x0 >= d.x1 - ob) {
+                materialize(y, ob, d.x1);
+                d.x1 = oa;
+            } else {
+                materialize(y, d.x0, oa);
+                d.x0 = ob;
+            }
+        }
+        float *p = rowp + size_t(ds.x0) * 3;
+        if (has_alpha) {
+            float *al = alpha.data() + size_t(y) * size_t(w);
+            for (i32 x = ds.x0; x < ds.x1; x++) al[x] += (1.f - al[x]) * c;
+        }
+        if (c >= SOLID) {
+            for (i32 x = ds.x0; x < ds.x1; x++, p += 3) {
+                p[0] = c0; p[1] = c1; p[2] = c2;
+            }
+        } else {
+            for (i32 x = ds.x0; x < ds.x1; x++, p += 3) {
+                p[0] += (c0 - p[0]) * c;
+                p[1] += (c1 - p[1]) * c;
+                p[2] += (c2 - p[2]) * c;
+            }
+        }
+    }
+}
+
 namespace {
 float blend_sep(int mode, float b, float s) {
     switch (mode) {

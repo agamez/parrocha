@@ -1142,6 +1142,13 @@ static bool poly_inside(const Polys &p, double x, double y, bool eo, const std::
     return eo ? (wn & 1) != 0 : wn != 0;
 }
 
+// Stable identity of a page object for the per-document content cache and retained-plan store.
+static u64 page_obj_key(const Obj &o) {
+    if (o.is(Kind::Ref)) return u64(o.i) * 2 + 1;
+    return ((o.u << 2) ^ (u64(o.a) << 1) ^ u64(o.kind)) | 0;
+}
+static u64 page_content_key(const PageInfo &pg) { return (u64(1) << 63) | page_obj_key(pg.page); }
+
 class Interp {
 public:
     ~Interp() {
@@ -1149,7 +1156,8 @@ public:
         if (trace_glyphs_ && ft_n_) fprintf(stderr, "flush_text: %llu rasterisations, %llu points, %.0fM cycles\n", (unsigned long long)ft_n_, (unsigned long long)ft_pts_, double(ft_cyc_) / 1e6);
     }
     Interp(Document &d, Canvas &cv, PatternCtx *pc = nullptr, Mat pat_base = {})
-        : doc_(d), st_(d.store()), cv_(cv), pc_(pc ? pc : &own_pc_), pat_base_(pat_base) {}
+        : doc_(d), st_(d.store()), cv_(cv), pc_(pc ? pc : &own_pc_), pat_base_(pat_base),
+          retain_(getenv("PARROCHA_RETAIN") != nullptr) {}
 
     // Runs a pattern cell's content (`ctm` maps pattern space to this canvas).
     Result<bool> run_tile(Bytes content, const Obj &res, const Mat &ctm, double bbox[4],
@@ -1223,12 +1231,12 @@ public:
     // touches the canvas first waits for the painter to drain (sync_canvas). Paint jobs read no graphics state.
     // Display-list batches: flat arrays, recycled, so a fill costs a few appends (no allocation).
     struct DustRow { int y; u8 ns; Span sp[2]; float col[3]; float a; };
-    struct GDustRec { double x0, y0, b, inv; };
+    using GDustRec = DustRec;
     // A string of dust glyphs (show_text's fast path), expanded into GDustRecs by prepare(): everything the
     // per-glyph loop reads, captured when the string is shown.
     struct GStrRec { Mat D0; double m0a, m0b, ox, oy, em, r, tfs, tc, tw, th; const FontEntry *fe; u32 s, n; };
     struct PCmd {
-        enum Kind : u8 { Fill, PathFill, Dust, GDust, Fn, GStr } kind;
+        enum Kind : u8 { Fill, PathFill, Dust, GDust, GStr, Text, Mask, HairFut } kind;
         Mat m;  // PathFill: user space to device
         u8 rule = 0;
         float col[3] = {0, 0, 0};
@@ -1242,12 +1250,16 @@ public:
         std::vector<u32> starts;
         std::vector<std::shared_ptr<SpanMask>> clips;
         std::vector<DustRow> dust;
-        std::vector<std::function<void()>> fns;
         std::vector<Verb> verbs;
         std::vector<GDustRec> gdust;
         std::vector<GStrRec> gstr;
         std::string chars;
         std::vector<GDustRec> gd2;  // expanded GStr commands
+        // Self-contained deferred paints that used to be std::function lambdas capturing the interpreter:
+        // precomputed masks (hairline area / dot batches), text polylines rasterised at replay, and hairlines
+        // whose mask is produced asynchronously on a job thread.
+        std::vector<std::shared_ptr<SpanMask>> masks;
+        std::vector<std::shared_future<std::optional<SpanMask>>> hair;
         // Filled in by prepare() on a job thread, before the painter replays the batch: per command, its
         // sub-pixel coverage (kind 1), its flattened outline (2: PathFill; 5: a big one, in fpolys), or "not
         // sub-pixel" (3: Fill).
@@ -1262,10 +1274,17 @@ public:
         std::vector<Pt> fpts;
         std::vector<u32> fstarts;
         std::vector<Polys> fpolys;  // big outlines, moved here whole (kind 5)
+        std::vector<DustSpan> dspans;  // prepared dust spans (kind 7)
+        std::vector<std::shared_ptr<SpanMask>> tmasks;  // text polylines rasterised in prepare()
         std::shared_future<void> ready;
+        bool kept = false;  // part of a retained page plan: recorded data survives, only work buffers are cleared
         void clear() {
-            cmds.clear(); pts.clear(); starts.clear(); clips.clear(); dust.clear(); fns.clear(); verbs.clear(); gdust.clear();
+            cmds.clear(); pts.clear(); starts.clear(); clips.clear(); dust.clear(); verbs.clear(); gdust.clear();
             prep.clear(); fpts.clear(); fstarts.clear(); fpolys.clear(); ready = {}; gstr.clear(); chars.clear(); gd2.clear();
+            masks.clear(); hair.clear(); tmasks.clear(); dspans.clear();
+        }
+        void clear_work() {
+            prep.clear(); fpts.clear(); fstarts.clear(); fpolys.clear(); ready = {}; gd2.clear(); tmasks.clear(); dspans.clear();
         }
         bool full() const { return cmds.size() >= 4096 || pts.size() >= (size_t(1) << 18) || dust.size() >= 16384 || gdust.size() >= 32768 || chars.size() >= 32768; }
     };
@@ -1273,13 +1292,13 @@ public:
         std::thread th;
         std::mutex mu;
         std::condition_variable cv;
-        std::vector<std::unique_ptr<PBatch>> q;  // FIFO (front = oldest)
+        std::vector<std::shared_ptr<PBatch>> q;  // FIFO (front = oldest)
         size_t head = 0;
-        std::vector<std::unique_ptr<PBatch>> spare;
+        std::vector<std::shared_ptr<PBatch>> spare;
         bool busy = false, stop = false;
     };
     std::unique_ptr<Painter> painter_;
-    std::unique_ptr<PBatch> pb_;
+    std::shared_ptr<PBatch> pb_;
     u32 clip_index(const std::shared_ptr<SpanMask> &c) {
         if (pb_->clips.empty() || pb_->clips.back() != c) pb_->clips.push_back(c);
         return u32(pb_->clips.size() - 1);
@@ -1389,16 +1408,55 @@ public:
         pb_->cmds.back().n++;
         if (pb_->full()) push_batch();
     }
-    void defer(std::function<void()> fn) {
+    // Deferred text batch: rasterised at replay on the painter (same order and maths as before).
+    void defer_text(Polys &&p, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
         PCmd c;
-        c.kind = PCmd::Fn;
-        c.a = u32(pb_->fns.size());
-        pb_->fns.push_back(std::move(fn));
+        c.kind = PCmd::Text;
+        std::copy(col, col + 3, c.col);
+        c.alpha = alpha;
+        c.clip = clip_index(clip);
+        c.a = u32(pb_->pts.size());
+        c.n = u32(p.pts.size());
+        c.s0 = u32(pb_->starts.size());
+        c.ns = u32(p.starts.size());
+        c.bbox = p.bbox;
+        pb_->pts.insert(pb_->pts.end(), p.pts.begin(), p.pts.end());
+        pb_->starts.insert(pb_->starts.end(), p.starts.begin(), p.starts.end());
+        pb_->cmds.push_back(c);
+        if (pb_->full()) push_batch();
+    }
+    void defer_mask(std::shared_ptr<SpanMask> mask, const float col[3], float alpha,
+                    const std::shared_ptr<SpanMask> &clip) {
+        PCmd c;
+        c.kind = PCmd::Mask;
+        std::copy(col, col + 3, c.col);
+        c.alpha = alpha;
+        c.clip = clip_index(clip);
+        c.a = u32(pb_->masks.size());
+        pb_->masks.push_back(std::move(mask));
+        pb_->cmds.push_back(c);
+        if (pb_->full()) push_batch();
+    }
+    void defer_hairfut(std::shared_future<std::optional<SpanMask>> fut, const float col[3], float alpha,
+                       const std::shared_ptr<SpanMask> &clip) {
+        PCmd c;
+        c.kind = PCmd::HairFut;
+        std::copy(col, col + 3, c.col);
+        c.alpha = alpha;
+        c.clip = clip_index(clip);
+        c.a = u32(pb_->hair.size());
+        pb_->hair.push_back(std::move(fut));
         pb_->cmds.push_back(c);
         if (pb_->full()) push_batch();
     }
     void push_batch() {
         if (pb_->cmds.empty()) return;
+        // Retained-plan recording: keep the recorded batch (raw vectors + CTM, not prepared coverage). The painter
+        // still paints it now; it only clears its work buffers afterwards.
+        if (retain_ && !plan_unsafe_) {
+            pb_->kept = true;
+            plan_batches_.push_back(pb_);
+        }
         if (!no_prep_) {
             auto pr = std::make_shared<std::promise<void>>();
             pb_->ready = pr->get_future().share();
@@ -1406,16 +1464,17 @@ public:
             jobs().submit([this, bp, pr] { prepare(*bp); pr->set_value(); });
         }
         Painter &P = *painter_;
-        std::unique_ptr<PBatch> next;
+        std::shared_ptr<PBatch> next;
+        std::shared_ptr<PBatch> batch = pb_;
         {
             std::unique_lock<std::mutex> lk(P.mu);
             // Bounded queue: a slow painter holds the interpreter back rather than piling up batches.
             P.cv.wait(lk, [&] { return P.q.size() - P.head < 8; });
-            P.q.push_back(std::move(pb_));
+            P.q.push_back(batch);
             if (!P.spare.empty()) { next = std::move(P.spare.back()); P.spare.pop_back(); }
         }
         P.cv.notify_all();
-        pb_ = next ? std::move(next) : std::make_unique<PBatch>();
+        pb_ = next ? std::move(next) : std::make_shared<PBatch>();
     }
     void sync_canvas() {
         if (!painter_) return;
@@ -1455,10 +1514,52 @@ public:
     }
     // Runs on a job thread, for a whole batch, while the painter composites earlier ones: flattening and sub-pixel
     // coverage read only the batch (and the canvas size), so batches prepare in parallel.
+    // Dust geometry → prepared spans (same arithmetic as dust_cover + paint_row's span merge). Clip is folded
+    // into the span coverage; the command's colour alpha is still applied at paint time.
+    static void dust_spans_of(std::vector<DustSpan> &out, const GDustRec *recs, size_t n, float ga,
+                              const SpanMask *clip, int W, int H) {
+        static const bool nomerge = getenv("PARROCHA_NOSOLIDMERGE") != nullptr;
+        for (size_t ri = 0; ri < n; ri++) {
+            const GDustRec &r = recs[ri];
+            const double bx1 = r.x0 + r.b, by1 = r.y0 + r.b;
+            const int ix0 = int(std::floor(r.x0)), iy0 = int(std::floor(r.y0));
+            for (int yy = iy0; yy <= iy0 + 1; yy++) {
+                const double oy = std::min(by1, double(yy + 1)) - std::max(r.y0, double(yy));
+                if (oy <= 0 || yy < 0 || yy >= H) continue;
+                if (clip && (yy < clip->y0 || yy >= clip->y0 + clip->h)) continue;
+                Span sp[2];
+                int ns = 0;
+                for (int xx = ix0; xx <= ix0 + 1; xx++) {
+                    const double ox = std::min(bx1, double(xx + 1)) - std::max(r.x0, double(xx));
+                    if (ox <= 0 || xx < 0 || xx >= W) continue;
+                    float cov = float(std::min(1.0, ox * oy * r.inv));
+                    if (clip) {
+                        float ca = 0;
+                        for (const Span &cs : clip->at_row(yy))
+                            if (xx >= cs.x0 && xx < cs.x1) { ca = cs.a; break; }
+                        cov *= ca;
+                    }
+                    if (cov > 0) sp[ns++] = Span{xx, xx + 1, cov};
+                }
+                for (int k = 0; k < ns; k++) {
+                    Span s = sp[k];
+                    const float c = s.a * ga;
+                    if (c >= SOLID && !nomerge)
+                        while (k + 1 < ns && sp[k + 1].x0 == s.x1 && sp[k + 1].a * ga >= SOLID) s.x1 = sp[++k].x1;
+                    out.push_back(DustSpan{yy, s.x0, s.x1, s.a});
+                }
+            }
+        }
+    }
+
     void prepare(PBatch &b) const {
         b.prep.assign(b.cmds.size(), PBatch::Prep{});
         b.fpts.clear();
         b.fstarts.clear();
+        b.fpolys.clear();
+        b.gd2.clear();
+        b.tmasks.clear();
+        b.dspans.clear();
         Polys tmp;
         Path tpath;
         SpanMask m;
@@ -1473,14 +1574,31 @@ public:
                 tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
                 tmp.starts.assign(b.starts.begin() + c.s0, b.starts.begin() + c.s0 + c.ns);
                 tmp.bbox = c.bbox;
+            } else if (c.kind == PCmd::GDust) {
+                r.a = u32(b.dspans.size());
+                dust_spans_of(b.dspans, b.gdust.data() + c.a, c.n, c.alpha, b.clips[c.clip].get(), cv_.w, cv_.h);
+                r.np = u32(b.dspans.size() - r.a);
+                r.kind = 7;
+                continue;
             } else if (c.kind == PCmd::GStr) {
-                r.a = u32(b.gd2.size());
+                const u32 g0 = u32(b.gd2.size());
                 for (u32 k = 0; k < c.n; k++) {
                     const GStrRec &g = b.gstr[c.a + k];
                     expand_gstr(g, b.chars.data() + g.s, cv_.w, cv_.h, b.gd2);
                 }
-                r.np = u32(b.gd2.size() - r.a);
-                r.kind = 4;
+                const u32 gn = u32(b.gd2.size() - g0);
+                r.a = u32(b.dspans.size());
+                dust_spans_of(b.dspans, b.gd2.data() + g0, gn, c.alpha, b.clips[c.clip].get(), cv_.w, cv_.h);
+                r.np = u32(b.dspans.size() - r.a);
+                r.kind = 7;
+                continue;
+            } else if (c.kind == PCmd::Text) {
+                tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                tmp.starts.assign(b.starts.begin() + c.s0, b.starts.begin() + c.s0 + c.ns);
+                tmp.bbox = c.bbox;
+                b.tmasks.push_back(std::make_shared<SpanMask>(rasterize(tmp, Rule::NonZero, cv_.w, cv_.h)));
+                r.a = u32(b.tmasks.size() - 1);
+                r.kind = 6;
                 continue;
             } else {
                 continue;
@@ -1536,11 +1654,12 @@ public:
                 paint_polys_at(tmp, Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
                 break;
             case PCmd::GDust: {
-                const SpanMask *clip = b.clips[c.clip].get();
-                for (u32 k = 0; k < c.n; k++) {
-                    const GDustRec &r = b.gdust[c.a + k];
-                    dust_cover(cv_, clip, r.x0, r.y0, r.b, r.inv, c.col, c.alpha);
+                if (prepared && b.prep[ci].kind == 7) {
+                    cv_.paint_dust_spans(b.dspans.data() + b.prep[ci].a, b.prep[ci].np, c.col, c.alpha);
+                    break;
                 }
+                const SpanMask *clip = b.clips[c.clip].get();
+                cv_.paint_dust(b.gdust.data() + c.a, c.n, c.col, c.alpha, clip);
                 break;
             }
             case PCmd::Dust:
@@ -1549,10 +1668,33 @@ public:
                     cv_.paint_spans(r.y, std::span<const Span>(r.sp, r.ns), r.col, r.a);
                 }
                 break;
-            case PCmd::Fn: b.fns[c.a](); break;
+            case PCmd::Text: {
+                if (prepared && b.prep[ci].kind == 6) {
+                    cv_.paint(*b.tmasks[b.prep[ci].a], c.col, c.alpha, b.clips[c.clip].get());
+                    break;
+                }
+                tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                tmp.starts.assign(b.starts.begin() + c.s0, b.starts.begin() + c.s0 + c.ns);
+                tmp.bbox = c.bbox;
+                SpanMask tm = rasterize(tmp, Rule::NonZero, cv_.w, cv_.h);
+                cv_.paint(tm, c.col, c.alpha, b.clips[c.clip].get());
+                break;
+            }
+            case PCmd::Mask:
+                cv_.paint(*b.masks[c.a], c.col, c.alpha, b.clips[c.clip].get());
+                break;
+            case PCmd::HairFut: {
+                const std::optional<SpanMask> &mk = b.hair[c.a].get();
+                if (mk) cv_.paint(*mk, c.col, c.alpha, b.clips[c.clip].get());
+                break;
+            }
             case PCmd::GStr: {
+                if (prepared && b.prep[ci].kind == 7) {
+                    cv_.paint_dust_spans(b.dspans.data() + b.prep[ci].a, b.prep[ci].np, c.col, c.alpha);
+                    break;
+                }
                 u32 a = 0, n = 0;
-                if (prepared) a = b.prep[ci].a, n = b.prep[ci].np;
+                if (prepared && b.prep[ci].kind == 4) a = b.prep[ci].a, n = b.prep[ci].np;
                 else {
                     a = u32(b.gd2.size());
                     for (u32 k = 0; k < c.n; k++) {
@@ -1562,10 +1704,7 @@ public:
                     n = u32(b.gd2.size()) - a;
                 }
                 const SpanMask *clip = b.clips[c.clip].get();
-                for (u32 k = 0; k < n; k++) {
-                    const GDustRec &r = b.gd2[a + k];
-                    dust_cover(cv_, clip, r.x0, r.y0, r.b, r.inv, c.col, c.alpha);
-                }
+                cv_.paint_dust(b.gd2.data() + a, n, c.col, c.alpha, clip);
                 break;
             }
             }
@@ -1573,14 +1712,15 @@ public:
     }
     void start_painter() {
         painter_ = std::make_unique<Painter>();
-        pb_ = std::make_unique<PBatch>();
+        pb_ = std::make_shared<PBatch>();
+        used_painter_ = true;
         Painter *P = painter_.get();
         P->th = std::thread([this, P] {
             Polys tmp;
             Path tpath;
             SpanMask sm;
             for (;;) {
-                std::unique_ptr<PBatch> b;
+                std::shared_ptr<PBatch> b;
                 {
                     std::unique_lock<std::mutex> lk(P->mu);
                     P->cv.wait(lk, [&] { return P->stop || P->head < P->q.size(); });
@@ -1591,10 +1731,13 @@ public:
                 }
                 P->cv.notify_all();
                 replay(*b, tmp, tpath, sm);
-                b->clear();
                 {
                     std::lock_guard<std::mutex> lk(P->mu);
-                    P->spare.push_back(std::move(b));
+                    if (b->kept) b->clear_work();
+                    else {
+                        b->clear();
+                        P->spare.push_back(std::move(b));
+                    }
                     P->busy = false;
                 }
                 P->cv.notify_all();
@@ -1670,7 +1813,7 @@ public:
             }
             f.cv.notify_all();
             const u64 pg = page_size(), upto = (p - (u64(1) << 20)) & ~(pg - 1), from = (f.released + pg - 1) & ~(pg - 1);
-            if (upto > from) discard(const_cast<u8 *>(f.buf) + from, size_t(upto - from));
+            if (upto > from && !keep_feed_) discard(const_cast<u8 *>(f.buf) + from, size_t(upto - from));
             f.released = upto;
         }
     }
@@ -1841,6 +1984,11 @@ public:
         };
         Bytes content{};
         bool single_big = false;
+        const bool cache_on = Document::inflate_cache_enabled();
+        const bool tr_c = getenv("PARROCHA_TRAZA") != nullptr;
+        const u64 ck = page_content_key(pg);
+        bool content_from_cache = false;
+        std::shared_ptr<const Document::DecodedBuf> held_content;
         {
             std::vector<Obj> parts;
             if (contents.is(Kind::Array)) {
@@ -1852,7 +2000,16 @@ public:
                 TRY(r, doc_.resolve(contents));
                 parts.push_back(r);
             }
-            single_big = big_content_stream(parts, &content) || big_content(parts, &content);
+            if (cache_on) {
+                if (auto b = doc_.decoded_cache_get(ck)) {
+                    held_content = b;
+                    content = b->bytes();
+                    single_big = true;
+                    content_from_cache = true;
+                    if (tr_c) fprintf(stderr, "inflate cache: content hit %zu bytes\n", b->n);
+                }
+            }
+            if (!content_from_cache) single_big = big_content_stream(parts, &content) || big_content(parts, &content);
         }
         if (!single_big) {
             if (contents.is(Kind::Array)) {
@@ -1863,6 +2020,7 @@ public:
             }
             content = Bytes{data.data(), data.size()};
         }
+        keep_feed_ = cache_on && !content_from_cache && big_ && feed_ != nullptr;
         TRY(res, doc_.resolve(pg.resources));
         if (const char *dp = getenv("PARROCHA_DUMPCONTENT")) {
             if (FILE *fo = fopen(dp, "wb")) {
@@ -1884,6 +2042,29 @@ public:
         auto r = run(content, res, 0);
         feed_join();
         flush_text();
+        if (r && cache_on && !content_from_cache) {
+            if (single_big && big_) {
+                size_t valid = feed_ ? size_t(feed_->final_n) : content.n;
+                if (valid > 0) {
+                    const u64 cap = big_.get_deleter().n;
+                    void *raw = big_.release();
+                    auto owner = std::shared_ptr<void>(raw, [cap](void *q) { if (q) munmap(q, cap); });
+                    auto buf = std::make_shared<Document::DecodedBuf>();
+                    buf->owner = owner;
+                    buf->p = static_cast<const u8 *>(raw);
+                    buf->n = valid;
+                    doc_.decoded_cache_put(ck, std::move(buf));
+                }
+            } else if (!single_big && !data.empty()) {
+                auto vec = std::make_shared<const std::vector<u8>>(std::move(data));
+                auto buf = std::make_shared<Document::DecodedBuf>();
+                buf->owner = vec;
+                buf->vec = vec;
+                buf->p = vec->data();
+                buf->n = vec->size();
+                doc_.decoded_cache_put(ck, std::move(buf));
+            }
+        }
         return r;
     }
 
@@ -1896,6 +2077,132 @@ public:
         nested_.reset();
         if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: %s\n", ok ? "used" : "aborted");
         return ok;
+    }
+
+    // Retained page plan (PARROCHA_RETAIN=1): the recorded batch chain plus what replay needs that outlives the
+    // interpreter (fonts referenced by deferred strings, clip/mask shared_ptrs, canvas geometry).
+    struct Plan {
+        int w = 0, h = 0;
+        Mat base;
+        std::vector<std::shared_ptr<PBatch>> batches;
+        std::vector<std::shared_ptr<FontEntry>> fonts;
+        RenderStats stats;
+        u64 ncmds = 0, npts = 0;
+        size_t bytes = 0;
+        u64 nfill = 0, npathfill = 0, ngstr = 0, nglyphs = 0, ngdust = 0, ndust = 0, ntext = 0, nmask = 0, nhair = 0;
+    };
+
+    const char *plan_block_reason() const {
+        if (!retain_) return "PARROCHA_RETAIN off";
+        if (!used_painter_) return "no painter (nested/NOPAINTER)";
+        if (plan_unsafe_) return "direct-canvas path (image/shading/pattern/form_texture/blend/direct paint)";
+        return "plan byte budget";
+    }
+
+    std::shared_ptr<Plan> snapshot_plan(const Mat &base, int w, int h) const {
+        if (!retain_ || !used_painter_ || plan_unsafe_) return nullptr;
+        auto p = std::make_shared<Plan>();
+        p->w = w;
+        p->h = h;
+        p->base = base;
+        p->batches = plan_batches_;
+        p->fonts.reserve(fonts_.size());
+        for (const auto &kv : fonts_) p->fonts.push_back(kv.second);
+        p->stats = stats;
+        size_t bytes = 0;
+        for (const auto &bp : p->batches) {
+            const PBatch &b = *bp;
+            p->ncmds += b.cmds.size();
+            p->npts += b.pts.size();
+            for (const PCmd &c : b.cmds) {
+                switch (c.kind) {
+                case PCmd::Fill: p->nfill++; break;
+                case PCmd::PathFill: p->npathfill++; break;
+                case PCmd::Dust: p->ndust++; break;
+                case PCmd::GDust: p->ngdust += c.n; break;
+                case PCmd::GStr: p->ngstr++; p->nglyphs += c.n; break;
+                case PCmd::Text: p->ntext++; break;
+                case PCmd::Mask: p->nmask++; break;
+                case PCmd::HairFut: p->nhair++; break;
+                }
+            }
+            bytes += b.cmds.size() * sizeof(PCmd) + b.pts.size() * sizeof(Pt) + b.starts.size() * 4 +
+                     b.clips.size() * sizeof(std::shared_ptr<SpanMask>) + b.verbs.size() * sizeof(Verb) +
+                     b.dust.size() * sizeof(DustRow) + b.gdust.size() * sizeof(GDustRec) +
+                     b.gstr.size() * sizeof(GStrRec) + b.chars.size() + b.masks.size() * sizeof(SpanMask) +
+                     b.hair.size() * (sizeof(std::shared_future<std::optional<SpanMask>>) + sizeof(SpanMask));
+            for (const auto &cl : b.clips)
+                if (cl) bytes += cl->row.size() * 4 + cl->spans.size() * sizeof(Span);
+            for (const auto &m : b.masks)
+                if (m) bytes += m->row.size() * 4 + m->spans.size() * sizeof(Span);
+            for (const auto &f : b.hair)
+                if (f.valid()) {
+                    const auto &mk = f.get();
+                    if (mk) bytes += mk->row.size() * 4 + mk->spans.size() * sizeof(Span);
+                }
+        }
+        p->bytes = bytes;
+        const size_t budget_mb = getenv("PARROCHA_RETAIN_MB") ? size_t(std::max(0l, atol(getenv("PARROCHA_RETAIN_MB")))) : 2048;
+        if (bytes > (budget_mb << 20)) {
+            if (getenv("PARROCHA_TRAZA"))
+                fprintf(stderr, "plan: not retained (%zu bytes exceeds PARROCHA_RETAIN_MB=%zu)\n", bytes, budget_mb);
+            return nullptr;
+        }
+        return p;
+    }
+
+    // Replays a retained plan against the same canvas geometry. Returns false (caller re-interprets) when the
+    // geometry differs; retained batches are device-space, so a different scale is never reused blindly.
+    static bool replay_plan(Document &doc, Canvas &cv, const Mat &base, const std::shared_ptr<void> &pv, RenderStats *out) {
+        auto p = std::static_pointer_cast<Plan>(pv);
+        if (!p) return false;
+        const bool same = p->w == cv.w && p->h == cv.h && p->base.a == base.a && p->base.b == base.b &&
+                          p->base.c == base.c && p->base.d == base.d && p->base.e == base.e && p->base.f == base.f;
+        if (!same) {
+            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "plan: geometry mismatch -> re-interpret\n");
+            return false;
+        }
+        Interp in(doc, cv);
+        Polys tmp;
+        Path tpath;
+        SpanMask sm;
+        const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+        double tprep = 0, trepl = 0;
+        // Prepare batches ahead of the replay on a wider pool, bounded so derived buffers stay small.
+        const size_t WINDOW = 48;
+        size_t next = 0;
+        const unsigned np = std::max(2u, std::min(8u, cpu_count()));
+        {
+            Jobs pj(np);
+            for (size_t i = 0; i < p->batches.size(); i++) {
+                while (next < p->batches.size() && next < i + WINDOW) {
+                    PBatch &nb = *p->batches[next];
+                    auto pr = std::make_shared<std::promise<void>>();
+                    nb.ready = pr->get_future().share();
+                    PBatch *bp = &nb;
+                    pj.submit([&in, bp, pr] { in.prepare(*bp); pr->set_value(); });
+                    next++;
+                }
+                PBatch &b = *p->batches[i];
+                double t0 = tr ? now() : 0;
+                if (b.ready.valid()) b.ready.wait();
+                double t1 = tr ? now() : 0;
+                in.replay(b, tmp, tpath, sm);
+                double t2 = tr ? now() : 0;
+                tprep += t1 - t0;
+                trepl += t2 - t1;
+                b.clear_work();
+            }
+        }
+        if (out) *out = p->stats;
+        if (tr)
+            fprintf(stderr, "plan: reuse geometry match, %zu batches %llu cmds %llu pts %zu bytes (fill %llu pathfill %llu gstr %llu glyphs %llu gdust %llu dust %llu text %llu mask %llu hair %llu) no inflate, no lex/interpret; prepare %.4fs replay %.4fs\n",
+                    p->batches.size(), (unsigned long long)p->ncmds, (unsigned long long)p->npts, p->bytes,
+                    (unsigned long long)p->nfill, (unsigned long long)p->npathfill, (unsigned long long)p->ngstr,
+                    (unsigned long long)p->nglyphs, (unsigned long long)p->ngdust, (unsigned long long)p->ndust,
+                    (unsigned long long)p->ntext, (unsigned long long)p->nmask, (unsigned long long)p->nhair,
+                    tprep, trepl);
+        return true;
     }
 
     RenderStats stats;
@@ -2281,7 +2588,7 @@ private:
         std::shared_ptr<SpanMask> clip;
         bool active = false;
     } tb_;
-    std::unordered_map<u64, std::unique_ptr<FontEntry>> fonts_;
+    std::unordered_map<u64, std::shared_ptr<FontEntry>> fonts_;
     int pending_clip_ = -1;  // -1 none, 0 nonzero, 1 even-odd
     std::unordered_set<i64> form_stack_;
     Polys scratch_;
@@ -2289,6 +2596,11 @@ private:
     PatternCtx own_pc_;
     PatternCtx *pc_;
     Mat pat_base_;  // pattern space parent: the page's default matrix, or the enclosing tile's
+    const bool retain_ = false;
+    bool used_painter_ = false;
+    bool plan_unsafe_ = false;
+    std::vector<std::shared_ptr<PBatch>> plan_batches_;
+    bool keep_feed_ = false;
 
     struct PatInfo {
         Obj obj;
@@ -2387,6 +2699,7 @@ private:
 
     // Paints mask `m` with the tiling pattern `pat`.
     Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga) {
+        plan_unsafe_ = true;  // paints directly onto the canvas (patterns/shadings are not in the batch chain)
         if (m.empty()) return true;
         if (pat.is(Kind::Dict)) {  // shading pattern (PatternType 2)
             TRY(pt, doc_.get(pat, st_.intern("PatternType")));
@@ -3405,6 +3718,7 @@ private:
     }
 
     Result<bool> shade(const Obj &res, Bytes name) {
+        plan_unsafe_ = true;  // shadings paint directly onto the canvas
         if (oc_hidden_) return true;
         TRY(sh, resource(res, "Shading", name));
         if (!sh.is(Kind::Dict) && !sh.is(Kind::Stream)) return true;
@@ -3518,6 +3832,7 @@ private:
     double tol() const { return 0.2; }
 
     void paint_polys(const Polys &p, Rule rule, const float col[3], float alpha) {
+        if (!(painter_ && !(g().bm && !getenv_nobm_))) plan_unsafe_ = true;  // direct/blend paint, not deferred
         if (painter_ && !(g().bm && !getenv_nobm_)) {
             defer_fill(p, rule, col, alpha, g().clip);
             return;
@@ -3698,10 +4013,7 @@ private:
         ft_n_++; ft_pts_ += tb_.polys.pts.size();
         if (painter_) {
             std::array<float, 3> c{tb_.col[0], tb_.col[1], tb_.col[2]};
-            defer([this, pc = std::move(tb_.polys), c, a = tb_.alpha, clip = tb_.clip] {
-                SpanMask m = rasterize(pc, Rule::NonZero, cv_.w, cv_.h);
-                cv_.paint(m, c.data(), a, clip.get());
-            });
+            defer_text(std::move(tb_.polys), c.data(), tb_.alpha, tb_.clip);
             tb_.polys = Polys{};
         } else {
             SpanMask m = rasterize(tb_.polys, Rule::NonZero, cv_.w, cv_.h);
@@ -3860,8 +4172,9 @@ private:
         if (!mk) return;
         if (painter_) {
             std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
-            defer([this, mk = std::move(*mk), c, alpha, clip = g().clip] { cv_.paint(mk, c.data(), alpha, clip.get()); });
+            defer_mask(std::make_shared<SpanMask>(std::move(*mk)), c.data(), alpha, g().clip);
         } else {
+            plan_unsafe_ = true;
             cv_.paint(*mk, g().stroke, alpha, g().clip.get());
         }
     }
@@ -3938,8 +4251,9 @@ private:
         db_.touch.clear();
         if (painter_) {
             std::array<float, 3> c{db_.col[0], db_.col[1], db_.col[2]};
-            defer([this, mk = std::move(mk), c, a = db_.alpha, clip = std::move(clip)] { cv_.paint(mk, c.data(), a, clip.get()); });
+            defer_mask(std::make_shared<SpanMask>(std::move(mk)), c.data(), db_.alpha, clip);
         } else {
+            plan_unsafe_ = true;
             cv_.paint(mk, db_.col, db_.alpha, clip.get());
         }
     }
@@ -4253,10 +4567,7 @@ private:
         std::shared_future<std::optional<SpanMask>> fut = task->get_future().share();
         jobs().submit([task] { (*task)(); });
         std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
-        defer([this, fut, c, alpha, clip = g().clip] {
-            const std::optional<SpanMask> &mk = fut.get();
-            if (mk) cv_.paint(*mk, c.data(), alpha, clip.get());
-        });
+        defer_hairfut(fut, c.data(), alpha, g().clip);
     }
 
     void dash_polyline(Stroker &sk, std::span<const Pt> sp, bool closed, const StrokeStyle &ss,
@@ -4457,7 +4768,7 @@ private:
     Result<FontEntry *> load_font(const Obj &fd) {
         u64 key = fd.u;
         if (auto it = fonts_.find(key); it != fonts_.end()) return it->second.get();
-        auto fe = std::make_unique<FontEntry>();
+        auto fe = std::make_shared<FontEntry>();
         for (double &w : fe->widths) w = -1;
         auto name_of = [&](const Obj &o) { return o.is(Kind::Name) ? std::string(st_.name_str(o.a)) : std::string(); };
         TRY(sub, doc_.get(fd, st_.intern("Subtype")));
@@ -4930,6 +5241,7 @@ private:
             defer_gdust(GDustRec{bx0, by0, b, inv}, G.fill, G.fa, G.clip);
             return true;
         }
+        plan_unsafe_ = true;
         dust_cover(cv_, G.clip.get(), bx0, by0, b, inv, G.fill, G.fa);
         return true;
     }
@@ -5248,6 +5560,7 @@ private:
     // neutral (alpha 1, Normal, no clip), and each instance composites it with its own blend mode, alpha and
     // clip/soft mask, as a group is composited. Rotated or reflected copies of a group reuse the same texture.
     bool form_texture(const Obj &xo, const double v[4], const Obj &parent_res, const Rect &dr, bool group = false) {
+        plan_unsafe_ = true;  // texture build/paint bypasses the display list
         double ext = std::fmax(dr.x1 - dr.x0, dr.y1 - dr.y0);
         static const bool no_big = getenv("PARROCHA_NOBIGTEX") != nullptr;
         if (ext > 64 && (!group || no_big || !(ext <= 2048))) return false;
@@ -5445,6 +5758,7 @@ private:
     // source row and filled as rows come out, so memory stays bounded whatever the image size.
     // xo: the image stream, or (inline images) a dictionary with full key names and the raw data in `inl`.
     Result<bool> draw_image(const Obj &xo, const Obj &res, const Bytes *inl = nullptr) {
+        plan_unsafe_ = true;  // images paint directly onto the canvas
         if (oc_hidden_) return true;
         flush_text();
         auto num = [&](const char *k, i64 dflt) -> i64 {
@@ -5869,6 +6183,10 @@ private:
             pipe = std::make_unique<TokenPipe>(content, std::move(av), nt);
             if (!painter_ && !nested_ && !getenv("PARROCHA_NOPAINTER")) start_painter();
         }
+        // Retained plans record the display list even for small pages, so the painter is started for them too.
+        if (depth == 0 && !painter_ && !nested_ && !getenv("PARROCHA_NOPAINTER") &&
+            getenv("PARROCHA_RETAIN") != nullptr)
+            start_painter();
         struct PainterStop {
             Interp *in;
             bool on;
@@ -6171,6 +6489,7 @@ private:
             nnames = 0;
         }
         while (gs_.size() > q_base) gs_.pop_back();  // unbalanced q inside a form or page
+        if (depth == 0) flush_text();  // while the painter is alive: the tail text belongs to the recorded plan
         return true;
     }
 };
@@ -6198,7 +6517,23 @@ static bool nested_candidate(Document &doc, const PageInfo &page) {
     return clips >= 8;
 }
 
+static std::atomic<u64> g_plan_replays{0}, g_plan_interprets{0};
+u64 plan_replay_count() { return g_plan_replays.load(std::memory_order_relaxed); }
+u64 plan_interpret_count() { return g_plan_interprets.load(std::memory_order_relaxed); }
+
 Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &base, Canvas &cv) {
+    const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+    if (getenv("PARROCHA_RETAIN") != nullptr) {
+        const u64 pk = page_obj_key(page.page);
+        if (auto pv = doc.page_plan(pk)) {
+            RenderStats st;
+            if (Interp::replay_plan(doc, cv, base, pv, &st)) {
+                g_plan_replays.fetch_add(1, std::memory_order_relaxed);
+                return st;
+            }
+        }
+    }
+    g_plan_interprets.fetch_add(1, std::memory_order_relaxed);
     if (!getenv("PARROCHA_NONESTED") && nested_candidate(doc, page)) {
         Interp nin(doc, cv);
         auto r = nin.try_nested(page, base);
@@ -6206,6 +6541,23 @@ Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &ba
     }
     Interp in(doc, cv);
     TRYV(in.run_page(page, base));
+    if (getenv("PARROCHA_RETAIN") != nullptr) {
+        auto plan = in.snapshot_plan(base, cv.w, cv.h);
+        const u64 pk = page_obj_key(page.page);
+        if (plan) {
+            if (tr)
+                fprintf(stderr, "plan: retained page (%zu batches, %llu cmds, %llu pts, %zu bytes; fill %llu pathfill %llu gstr %llu glyphs %llu gdust %llu dust %llu text %llu mask %llu hair %llu)\n",
+                        plan->batches.size(), (unsigned long long)plan->ncmds, (unsigned long long)plan->npts,
+                        plan->bytes, (unsigned long long)plan->nfill, (unsigned long long)plan->npathfill,
+                        (unsigned long long)plan->ngstr, (unsigned long long)plan->nglyphs,
+                        (unsigned long long)plan->ngdust, (unsigned long long)plan->ndust,
+                        (unsigned long long)plan->ntext, (unsigned long long)plan->nmask,
+                        (unsigned long long)plan->nhair);
+            doc.set_page_plan(pk, std::move(plan));
+        } else if (tr) {
+            fprintf(stderr, "plan: not retained (%s)\n", in.plan_block_reason());
+        }
+    }
     return in.stats;
 }
 

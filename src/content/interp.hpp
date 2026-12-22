@@ -12,4 +12,9 @@ struct RenderStats {
 // Draws the page into `cv` (already sized). `base` maps default user space to device pixels.
 Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &base, Canvas &cv);
 
+// Counters for the retained-plan path (PARROCHA_RETAIN=1): how many page draws replayed a retained plan
+// (skipping lex+interpret) and how many went through interpretation. Exposed for tests and tracing.
+u64 plan_replay_count();
+u64 plan_interpret_count();
+
 }  // namespace parrocha

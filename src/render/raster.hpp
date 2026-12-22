@@ -36,6 +36,16 @@ struct SpanMask {
 // Coverage values at or above this are treated as full (error < 1/20000 of a level).
 constexpr float SOLID = 0.99995f;
 
+// Sub-pixel glyph dust box: b×b box at (x0, y0), density inv (see Interp's glyph dust LOD).
+struct DustRec {
+    double x0 = 0, y0 = 0, b = 0, inv = 0;
+};
+// Prepared single-row dust coverage (clip already folded into a); one per dust_cover span.
+struct DustSpan {
+    i32 y = 0, x0 = 0, x1 = 0;
+    float a = 0;
+};
+
 SpanMask rasterize(const Polys &p, Rule rule, int W, int H);
 SpanMask intersect(const SpanMask &a, const SpanMask &b);
 
@@ -79,6 +89,10 @@ struct Canvas {
         if (!q_.empty()) drain();
         paint_row(y, spans, color, alpha);
     }
+    // Paints a run of sub-pixel dust boxes in order (same arithmetic as one paint_spans per box, inlined).
+    void paint_dust(const DustRec *recs, size_t n, const float color[3], float alpha, const SpanMask *clip);
+    // Paints prepared dust spans (same per-span arithmetic, clip/merge already resolved by prepare()).
+    void paint_dust_spans(const DustSpan *spans, size_t n, const float color[3], float alpha);
     // Same result as paint(rasterize(p, rule, w, h), color, alpha, clip), but may be deferred: queued fills are
     // rasterised in parallel and painted in order before any other change to (or read of) the canvas.
     void fill(const Polys &p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip);
