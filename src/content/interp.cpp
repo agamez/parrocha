@@ -2120,12 +2120,34 @@ public:
         double tc = 0, tw = 0, th = 1, tl = 0, tfs = 0, rise = 0;
         int tr = 0, bm = 0;
     };
-    enum PlanKind : u8 { PL_Fill, PL_Stroke, PL_Text, PL_Flush };
+    enum PlanKind : u8 { PL_Fill, PL_Stroke, PL_Text, PL_Flush, PL_Form, PL_Pattern, PL_Image };
     struct PlanOp {
         u8 kind = 0, rule = 0;
         u32 state = 0;
-        // Fill/Stroke: a=p0, b=np, c=v0, d=nv.  Text: a=chars0, b=n, c=tm index.
+        // Fill/Stroke: a=p0, b=np, c=v0, d=nv.  Text: a=chars0, b=n, c=tm index.  Form: a=forms index.
         u32 a = 0, b = 0, c = 0, d = 0;
+    };
+    // A Form XObject draw re-executed at replay: the form stream and the resource dictionary in which it was
+    // found, plus the graphics state that PlanState does not carry (colour component counts and converters,
+    // text matrix) so the form's sub-interpretation sees the identical state chain as a fresh render.
+    struct PlanForm {
+        Obj xo;   // resolved form stream object
+        Obj res;  // parent resource dictionary (fallback when the form has no /Resources)
+        int fill_n = 1, stroke_n = 1;
+        std::shared_ptr<const struct ColorConv> fill_conv, stroke_conv;
+        Mat tm;
+    };
+    // A tiling-pattern fill re-executed at replay: the pattern object plus the filled path in plan arrays.
+    struct PlanPattern {
+        Obj pat;
+        u32 p0 = 0, np = 0, v0 = 0, nv = 0;  // raw path in plan pverbs/ppts
+        u8 rule = 0;
+    };
+    // An image XObject draw re-executed at replay: the image stream and the resource dictionary for its
+    // colour space lookup (decoding is cached per document, as in a fresh render).
+    struct PlanImage {
+        Obj xo;
+        Obj res;
     };
     // Spatial index over plan ops (built once per plan when PARROCHA_TILES is on). Per-op bboxes are in page
     // default user space (the CTM chain with the page base matrix replaced by identity), so the index is
@@ -2168,6 +2190,9 @@ public:
         std::vector<PlanState> states;
         std::vector<PlanCtm> ctms;
         std::vector<PlanClip> clips;
+        std::vector<PlanForm> forms;
+        std::vector<PlanPattern> pats;
+        std::vector<PlanImage> images;
         std::vector<Mat> tms;
         std::vector<Pt> ppts;
         std::vector<Verb> pverbs;
@@ -2175,7 +2200,7 @@ public:
         std::vector<double> dashes;
         std::vector<std::shared_ptr<FontEntry>> fonts;
         RenderStats stats;
-        u64 nfill = 0, nstroke = 0, ntext = 0, nclip = 0, nflush = 0;
+        u64 nfill = 0, nstroke = 0, ntext = 0, nform = 0, npat = 0, nimage = 0, nclip = 0, nflush = 0;
         size_t bytes = 0;
         PlanIndex index;
         bool tcache_valid = false;
@@ -2217,7 +2242,7 @@ public:
     const char *plan_block_reason() const {
         if (!retain_) return "PARROCHA_RETAIN off";
         if (!used_painter_) return "no painter (nested/NOPAINTER)";
-        if (plan_unsafe_) return "direct-canvas path (image/shading/pattern/form_texture/blend/direct paint)";
+        if (plan_unsafe_) return "unrecordable direct-canvas path (shading/inline image/stroke or shading pattern/blend/soft mask/Type3)";
         return "plan byte budget";
     }
 
@@ -2231,6 +2256,9 @@ public:
         std::vector<PlanState>().swap(plan_states_);
         std::vector<PlanCtm>().swap(plan_ctms_);
         std::vector<PlanClip>().swap(plan_clips_);
+        std::vector<PlanForm>().swap(plan_forms_);
+        std::vector<PlanPattern>().swap(plan_pats_);
+        std::vector<PlanImage>().swap(plan_images_);
         std::vector<Mat>().swap(plan_tms_);
         std::vector<Pt>().swap(plan_ppts_);
         std::vector<Verb>().swap(plan_pverbs_);
@@ -2297,8 +2325,7 @@ public:
         if (G.clip) {
             auto it = plan_clip_map_.find(G.clip.get());
             if (it == plan_clip_map_.end()) {
-                plan_unsafe_ = true; plan_discard();
-                plan_discard();
+                plan_mark_unsafe();
                 return UINT32_MAX;
             }
             clip = it->second;
@@ -2389,11 +2416,63 @@ public:
         plan_tms_.push_back(tm_);
         plan_ops_.push_back(o);
     }
+    void plan_record_pattern_fill(u8 rule) {
+        if (!recording_plan()) return;
+        u32 st = plan_capture_state();
+        if (st == UINT32_MAX || !recording_plan()) return;
+        PlanPattern pd;
+        pd.pat = g().fill_pat;
+        pd.rule = rule;
+        pd.v0 = u32(plan_pverbs_.size());
+        pd.nv = u32(path_.verbs.size());
+        plan_pverbs_.insert(plan_pverbs_.end(), path_.verbs.begin(), path_.verbs.end());
+        pd.p0 = u32(plan_ppts_.size());
+        pd.np = u32(path_.pts.size());
+        plan_ppts_.insert(plan_ppts_.end(), path_.pts.begin(), path_.pts.end());
+        plan_pats_.push_back(std::move(pd));
+        PlanOp o;
+        o.kind = PL_Pattern;
+        o.state = st;
+        o.a = u32(plan_pats_.size() - 1);
+        plan_ops_.push_back(o);
+    }
     void plan_record_flush() {
         if (!recording_plan()) return;
         PlanOp o;
         o.kind = PL_Flush;
         plan_ops_.push_back(o);
+    }
+    bool plan_record_image(const Obj &xo, const Obj &res) {
+        if (!recording_plan()) return false;
+        u32 st = plan_capture_state();
+        if (st == UINT32_MAX || !recording_plan()) return false;
+        plan_images_.push_back(PlanImage{xo, res});
+        PlanOp o;
+        o.kind = PL_Image;
+        o.state = st;
+        o.a = u32(plan_images_.size() - 1);
+        plan_ops_.push_back(o);
+        return true;
+    }
+    bool plan_record_form(const Obj &xo, const Obj &res) {
+        if (!recording_plan()) return false;
+        u32 st = plan_capture_state();
+        if (st == UINT32_MAX || !recording_plan()) return false;
+        PlanForm f;
+        f.xo = xo;
+        f.res = res;
+        f.fill_n = g().fill_n;
+        f.stroke_n = g().stroke_n;
+        f.fill_conv = g().fill_conv;
+        f.stroke_conv = g().stroke_conv;
+        f.tm = tm_;
+        plan_forms_.push_back(std::move(f));
+        PlanOp o;
+        o.kind = PL_Form;
+        o.state = st;
+        o.a = u32(plan_forms_.size() - 1);
+        plan_ops_.push_back(o);
+        return true;
     }
     void plan_record_clip(const SpanMask *mask, i32 parent, u8 rule) {
         if (!recording_plan()) return;
@@ -2411,8 +2490,10 @@ public:
         plan_clip_map_[mask] = i32(plan_clips_.size() - 1);
     }
     bool plan_mark_unsafe() {
-        plan_unsafe_ = true; plan_discard();
-        plan_discard();
+        if (!plan_suppress_) {
+            plan_unsafe_ = true;
+            plan_discard();
+        }
         return false;
     }
 
@@ -2460,6 +2541,8 @@ public:
             const PlanOp &o = p.ops[i];
             if (o.kind == PL_Flush || o.kind == PL_Stroke) p.misc.push_back(u32(i));
             if (o.kind == PL_Flush) continue;
+            // Forms are re-executed; without their device bounds recorded, tile filtering runs unfiltered.
+            if (o.kind == PL_Form) { ix.unfiltered = true; break; }
             if (o.state >= p.states.size()) { ix.unfiltered = true; break; }
             const PlanState &st = p.states[o.state];
             if (st.ctm >= rel.size()) { ix.unfiltered = true; break; }
@@ -2476,6 +2559,26 @@ public:
                     double r = st.width > 0 ? st.width * 0.5 * std::max(1.0, st.miter) : 0.0;
                     if (!(r >= 0) || !std::isfinite(r)) r = 0;
                     ux0 -= r; uy0 -= r; ux1 += r; uy1 += r;
+                }
+                double x0, y0, x1, y1;
+                xform_box(M, ux0, uy0, ux1, uy1, x0, y0, x1, y1);
+                add_bbox(i, x0, y0, x1, y1);
+                any = true;
+            } else if (o.kind == PL_Image) {
+                // Images are drawn in the unit square transformed by the CTM.
+                double x0, y0, x1, y1;
+                xform_box(M, 0, 0, 1, 1, x0, y0, x1, y1);
+                add_bbox(i, x0, y0, x1, y1);
+                any = true;
+            } else if (o.kind == PL_Pattern) {
+                if (o.a >= p.pats.size()) { ix.unfiltered = true; break; }
+                const PlanPattern &pd = p.pats[o.a];
+                if (pd.np == 0 || pd.p0 > p.ppts.size() || size_t(pd.np) > p.ppts.size() - pd.p0) continue;
+                double ux0 = 1e300, uy0 = 1e300, ux1 = -1e300, uy1 = -1e300;
+                for (u32 k = 0; k < pd.np; k++) {
+                    const Pt &q = p.ppts[size_t(pd.p0) + k];
+                    ux0 = std::min(ux0, q.x); ux1 = std::max(ux1, q.x);
+                    uy0 = std::min(uy0, q.y); uy1 = std::max(uy1, q.y);
                 }
                 double x0, y0, x1, y1;
                 xform_box(M, ux0, uy0, ux1, uy1, x0, y0, x1, y1);
@@ -2688,6 +2791,8 @@ public:
                 break;
             case PL_Fill:
             case PL_Stroke:
+            case PL_Pattern:
+            case PL_Image:
                 if (bld.tb_.active || bld.db_.active) bld.flush_text();
                 break;
             case PL_Text: {
@@ -2857,6 +2962,9 @@ public:
         p->states = std::move(plan_states_);
         p->ctms = std::move(plan_ctms_);
         p->clips = std::move(plan_clips_);
+        p->forms = std::move(plan_forms_);
+        p->pats = std::move(plan_pats_);
+        p->images = std::move(plan_images_);
         p->tms = std::move(plan_tms_);
         p->ppts = std::move(plan_ppts_);
         p->pverbs = std::move(plan_pverbs_);
@@ -2867,6 +2975,8 @@ public:
         p->stats = stats;
         size_t bytes = p->ops.size() * sizeof(PlanOp) + p->states.size() * sizeof(PlanState) +
                       p->ctms.size() * sizeof(PlanCtm) + p->clips.size() * sizeof(PlanClip) +
+                      p->forms.size() * sizeof(PlanForm) + p->pats.size() * sizeof(PlanPattern) +
+                      p->images.size() * sizeof(PlanImage) +
                       p->tms.size() * sizeof(Mat) + p->ppts.size() * sizeof(Pt) + p->pverbs.size() * sizeof(Verb) +
                       p->chars.size() + p->dashes.size() * sizeof(double);
         for (const PlanOp &o : p->ops) {
@@ -2874,6 +2984,9 @@ public:
             case PL_Fill: p->nfill++; break;
             case PL_Stroke: p->nstroke++; break;
             case PL_Text: p->ntext++; break;
+            case PL_Form: p->nform++; break;
+            case PL_Pattern: p->npat++; break;
+            case PL_Image: p->nimage++; break;
             case PL_Flush: p->nflush++; break;
             }
         }
@@ -2990,13 +3103,13 @@ public:
             std::shared_ptr<SpanMask> cl = b.clip >= 0 ? cms[size_t(b.clip)] : nullptr;
             in.defer_mask(b.mask, b.col, b.alpha, cl);
         };
-        auto do_op = [&](size_t oi) {
+        auto do_op = [&](size_t oi) -> bool {
             const PlanOp &o = p->ops[oi];
             if (o.kind == PL_Text && filtered && selected[oi]) n_text_sel++;
             // A cached outline-text op is replaced by its batch mask (painted at its trigger index).
             const TextClass optc = o.kind == PL_Text && use_cache ? TextClass(p->tcache_cls[oi])
                                  : o.kind == PL_Text ? plan_text_class(*p, o, ctms) : TX_None;
-            if (use_cache && o.kind == PL_Text && optc == TX_Outline) return;
+            if (use_cache && o.kind == PL_Text && optc == TX_Outline) return true;
             if (o.kind == PL_Stroke && use_scache) {
                 while (scached_i < p->scache.size() && p->scache[scached_i].op < oi) scached_i++;
                 if (scached_i < p->scache.size() && p->scache[scached_i].op == oi) {
@@ -3009,12 +3122,12 @@ public:
                     } else if (in.tb_.active || in.db_.active) {
                         in.flush_text();
                     }
-                    return;
+                    return true;
                 }
             }
             if (filtered && o.kind != PL_Flush && !selected[oi]) {
                 bool skip_op = true;
-                if (o.kind == PL_Fill || o.kind == PL_Stroke) {
+                if (o.kind == PL_Fill || o.kind == PL_Stroke || o.kind == PL_Pattern || o.kind == PL_Image) {
                     if (in.tb_.active || in.db_.active) in.flush_text();
                 } else if (o.kind == PL_Text) {
                     if (optc == TX_Outline || optc == TX_Other) {
@@ -3031,7 +3144,7 @@ public:
                         }
                     }
                 }
-                if (skip_op) return;
+                if (skip_op) return true;
             }
             switch (o.kind) {
             case PL_Flush:
@@ -3059,7 +3172,43 @@ public:
                 in.tm_pend_ = false;
                 in.show_text(std::string_view(p->chars.data() + o.a, o.b));
                 break;
+            case PL_Form: {
+                if (o.a >= p->forms.size()) return false;
+                set_state(o.state);
+                in.sync_canvas();  // a fresh Do flushes the painter before sub-interpreting the form
+                if (in.tb_.active || in.db_.active) in.flush_text();
+                auto fr = in.replay_form(p->forms[size_t(o.a)]);
+                if (!fr || !*fr) return false;
+                break;
             }
+            case PL_Pattern: {
+                if (o.a >= p->pats.size()) return false;
+                const PlanPattern &pd = p->pats[size_t(o.a)];
+                set_state(o.state);
+                in.flush_text();
+                in.path_.clear();
+                in.path_.verbs.assign(p->pverbs.begin() + pd.v0, p->pverbs.begin() + pd.v0 + pd.nv);
+                in.path_.pts.assign(p->ppts.begin() + pd.p0, p->ppts.begin() + pd.p0 + pd.np);
+                in.path_.has_cur = !in.path_.verbs.empty();
+                flatten(in.path_, in.g().ctm, in.tol(), in.scratch_);
+                in.sync_canvas();
+                SpanMask pm = rasterize(in.scratch_, pd.rule ? Rule::EvenOdd : Rule::NonZero, cv.w, cv.h);
+                (void)in.paint_pattern(pm, pd.pat, in.g().fa);
+                in.path_.clear();
+                break;
+            }
+            case PL_Image: {
+                if (o.a >= p->images.size()) return false;
+                const PlanImage &im = p->images[size_t(o.a)];
+                set_state(o.state);
+                in.sync_canvas();  // a fresh Do flushes the painter before the image is painted
+                if (in.tb_.active || in.db_.active) in.flush_text();
+                auto ir = in.draw_image(im.xo, im.res);
+                if (!ir || !*ir) return false;
+                break;
+            }
+            }
+            return true;
         };
         auto paint_triggers = [&](size_t upto) {
             if (!use_cache) return;
@@ -3076,13 +3225,13 @@ public:
             todo.erase(std::unique(todo.begin(), todo.end()), todo.end());
             for (u32 oi : todo) {
                 paint_triggers(oi);
-                do_op(oi);
+                if (!do_op(oi)) return false;
             }
             paint_triggers(p->ops.size());
         } else {
             for (size_t oi = 0; oi < p->ops.size(); oi++) {
                 paint_triggers(oi);
-                do_op(oi);
+                if (!do_op(oi)) return false;
             }
             paint_triggers(p->ops.size());
         }
@@ -3096,18 +3245,20 @@ public:
         if (tr) {
             double dt = now() - t0;
             if (tile_rect) {
-                fprintf(stderr, "plan: tile replay (record %dx%d, tile %d,%d %dx%d of target %dx%d, %zu/%zu ops%s: fill %llu stroke %llu text %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes incl index); replay %.4fs\n",
+                fprintf(stderr, "plan: tile replay (record %dx%d, tile %d,%d %dx%d of target %dx%d, %zu/%zu ops%s: fill %llu stroke %llu text %llu form %llu pat %llu image %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes incl index); replay %.4fs\n",
                         p->rec_w, p->rec_h, cv.view_x0(), cv.view_y0(), cv.view_w(), cv.view_h(), cv.w, cv.h,
                         nsel, p->ops.size(), filtered ? " selected" : " (unfiltered)", (unsigned long long)p->nfill,
-                        (unsigned long long)p->nstroke, (unsigned long long)p->ntext, (unsigned long long)p->nclip,
+                        (unsigned long long)p->nstroke, (unsigned long long)p->ntext, (unsigned long long)p->nform,
+                        (unsigned long long)p->npat, (unsigned long long)p->nimage, (unsigned long long)p->nclip,
                         (unsigned long long)p->nflush, p->states.size(), p->ctms.size(), p->bytes, dt);
                 fprintf(stderr, "plan: tile text ops selected %zu, dust skipped %zu, cache %s (%zu batches, %zu bytes), stroke cache %s (%zu masks, %zu bytes)\n",
                         n_text_sel, n_text_dust_skip, use_cache ? "used" : "miss", p->tcache.size(), p->tcache_bytes,
                         use_scache ? "used" : "miss", p->scache.size(), p->scache_bytes);
             } else {
-                fprintf(stderr, "plan: reuse scale-independent (record %dx%d, target %dx%d, %zu ops: fill %llu stroke %llu text %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes; re-evaluated at target scale) no inflate, no lex/interpret; replay %.4fs\n",
+                fprintf(stderr, "plan: reuse scale-independent (record %dx%d, target %dx%d, %zu ops: fill %llu stroke %llu text %llu form %llu pat %llu image %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes; re-evaluated at target scale) no inflate, no lex/interpret; replay %.4fs\n",
                         p->rec_w, p->rec_h, cv.w, cv.h, p->ops.size(), (unsigned long long)p->nfill,
-                        (unsigned long long)p->nstroke, (unsigned long long)p->ntext, (unsigned long long)p->nclip,
+                        (unsigned long long)p->nstroke, (unsigned long long)p->ntext, (unsigned long long)p->nform,
+                        (unsigned long long)p->npat, (unsigned long long)p->nimage, (unsigned long long)p->nclip,
                         (unsigned long long)p->nflush, p->states.size(), p->ctms.size(), p->bytes, dt);
             }
         }
@@ -3517,6 +3668,9 @@ private:
     std::vector<PlanState> plan_states_;
     std::vector<PlanCtm> plan_ctms_;
     std::vector<PlanClip> plan_clips_;
+    std::vector<PlanForm> plan_forms_;
+    std::vector<PlanPattern> plan_pats_;
+    std::vector<PlanImage> plan_images_;
     std::vector<Mat> plan_tms_;
     std::vector<Pt> plan_ppts_;
     std::vector<Verb> plan_pverbs_;
@@ -3627,7 +3781,7 @@ private:
 
     // Paints mask `m` with the tiling pattern `pat`.
     Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga) {
-        plan_unsafe_ = true; plan_discard();  // paints directly onto the canvas (patterns/shadings are not in the batch chain)
+        plan_mark_unsafe();  // paints directly onto the canvas (patterns/shadings are not in the batch chain)
         if (m.empty()) return true;
         if (pat.is(Kind::Dict)) {  // shading pattern (PatternType 2)
             TRY(pt, doc_.get(pat, st_.intern("PatternType")));
@@ -4648,7 +4802,7 @@ private:
     }
 
     Result<bool> shade(const Obj &res, Bytes name) {
-        plan_unsafe_ = true; plan_discard();  // shadings paint directly onto the canvas
+        plan_mark_unsafe();  // shadings paint directly onto the canvas
         if (oc_hidden_) return true;
         TRY(sh, resource(res, "Shading", name));
         if (!sh.is(Kind::Dict) && !sh.is(Kind::Stream)) return true;
@@ -4762,7 +4916,7 @@ private:
     double tol() const { return 0.2; }
 
     void paint_polys(const Polys &p, Rule rule, const float col[3], float alpha) {
-        if (!(painter_ && !(g().bm && !getenv_nobm_))) { plan_unsafe_ = true; plan_discard(); }  // direct/blend paint, not deferred
+        if (!(painter_ && !(g().bm && !getenv_nobm_))) { plan_mark_unsafe(); }  // direct/blend paint, not deferred
         if (painter_ && !(g().bm && !getenv_nobm_)) {
             defer_fill(p, rule, col, alpha, g().clip);
             return;
@@ -5025,7 +5179,12 @@ private:
         if (oc_hidden_) return;
         if (rec_) { rec_fill(rule == Rule::EvenOdd); return; }
         flush_text();
-        if (recording_plan()) plan_record_fill(rule == Rule::EvenOdd ? 1 : 0);
+        if (g().fill_pattern) {
+            if (g().fill_pat.is(Kind::Stream)) plan_record_pattern_fill(rule == Rule::EvenOdd ? 1 : 0);
+            else plan_mark_unsafe();  // shading patterns (PatternType 2) stay outside the plan
+        } else if (recording_plan()) {
+            plan_record_fill(rule == Rule::EvenOdd ? 1 : 0);
+        }
         stats.fills++;
         if (painter_ && !g().fill_pattern && !(g().bm && !getenv_nobm_)) {
             defer_path_fill(path_, g().ctm, rule, g().fill, g().fa, g().clip);
@@ -5036,6 +5195,7 @@ private:
             sync_canvas();
             if (g().fill_pat.is(Kind::Null)) { stats.skipped++; return; }
             SpanMask m = rasterize(scratch_, rule, cv_.w, cv_.h);
+            PlanSuppress pat_guard(plan_suppress_);
             if (!paint_pattern(m, g().fill_pat, g().fa)) stats.skipped++;
             return;
         }
@@ -5141,7 +5301,7 @@ private:
             std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
             defer_mask(std::make_shared<SpanMask>(std::move(*mk)), c.data(), alpha, g().clip);
         } else {
-            plan_unsafe_ = true; plan_discard();
+            plan_mark_unsafe();
             if (collect_stroke_batches_) {
                 PlanStrokeBatch b;
                 b.op = collect_trigger_;
@@ -5231,7 +5391,7 @@ private:
             std::array<float, 3> c{db_.col[0], db_.col[1], db_.col[2]};
             defer_mask(std::make_shared<SpanMask>(std::move(mk)), c.data(), db_.alpha, clip);
         } else {
-            plan_unsafe_ = true; plan_discard();
+            plan_mark_unsafe();
             cv_.paint(mk, db_.col, db_.alpha, clip.get());
         }
     }
@@ -5611,8 +5771,7 @@ private:
             if (g().clip) {
                 auto it = plan_clip_map_.find(g().clip.get());
                 if (it == plan_clip_map_.end()) {
-                    plan_unsafe_ = true;
-                    plan_discard();
+                    plan_mark_unsafe();
                 } else parent = it->second;
             }
             if (recording_plan()) plan_record_clip(nm.get(), parent, pending_clip_ ? 1 : 0);
@@ -5913,8 +6072,7 @@ private:
         FontEntry *fe = G.font;
         if (!fe) { stats.skipped++; return; }
         if (fe->t3) {
-            plan_unsafe_ = true;
-            plan_discard();
+            plan_mark_unsafe();
             show_text_t3(fe, str);
             return;
         }
@@ -6121,8 +6279,7 @@ private:
     // Type 3 text: each glyph's CharProc runs as a content stream under FontMatrix × text rendering matrix.
     int t3_depth_ = 0;
     void show_text_t3(FontEntry *fe, std::string_view str) {
-        plan_unsafe_ = true;
-        plan_discard();
+        plan_mark_unsafe();
         flush_text();
         const bool draw = g().tr != 3 && g().tr != 7 && fe->t3procs.is(Kind::Dict) && t3_depth_ < 8;
         for (unsigned char ch : str) {
@@ -6250,7 +6407,7 @@ private:
             defer_gdust(GDustRec{bx0, by0, b, inv}, G.fill, G.fa, G.clip);
             return true;
         }
-        plan_unsafe_ = true; plan_discard();
+        plan_mark_unsafe();
         dust_cover(cv_, G.clip.get(), bx0, by0, b, inv, G.fill, G.fa);
         return true;
     }
@@ -6391,8 +6548,7 @@ private:
     // Soft mask (§11.6.5.2): the mask group is rendered at page resolution over its backdrop; its luminosity
     // (or alpha) becomes fractional clip coverage, so every later paint in this graphics state is masked.
     Result<bool> apply_smask(const Obj &sm, const Obj &res) {
-        plan_unsafe_ = true;
-        plan_discard();
+        plan_mark_unsafe();
         TRY(so, doc_.get(sm, st_.intern("S")));
         TRY(gf, doc_.get(sm, st_.intern("G")));
         if (!so.is(Kind::Name) || !gf.is(Kind::Stream)) return true;
@@ -6572,7 +6728,7 @@ private:
     // neutral (alpha 1, Normal, no clip), and each instance composites it with its own blend mode, alpha and
     // clip/soft mask, as a group is composited. Rotated or reflected copies of a group reuse the same texture.
     bool form_texture(const Obj &xo, const double v[4], const Obj &parent_res, const Rect &dr, bool group = false) {
-        plan_unsafe_ = true; plan_discard();  // texture build/paint bypasses the display list
+        plan_mark_unsafe();  // texture build/paint bypasses the display list
         double ext = std::fmax(dr.x1 - dr.x0, dr.y1 - dr.y0);
         static const bool no_big = getenv("PARROCHA_NOBIGTEX") != nullptr;
         if (ext > 64 && (!group || no_big || !(ext <= 2048))) return false;
@@ -6772,7 +6928,7 @@ private:
     // source row and filled as rows come out, so memory stays bounded whatever the image size.
     // xo: the image stream, or (inline images) a dictionary with full key names and the raw data in `inl`.
     Result<bool> draw_image(const Obj &xo, const Obj &res, const Bytes *inl = nullptr) {
-        plan_unsafe_ = true; plan_discard();  // images paint directly onto the canvas
+        plan_mark_unsafe();  // images paint directly onto the canvas
         if (oc_hidden_) return true;
         flush_text();
         auto num = [&](const char *k, i64 dflt) -> i64 {
@@ -7054,19 +7210,7 @@ private:
         return true;
     }
 
-    Result<bool> do_xobject(const Obj &res, Bytes name, u32 depth) {
-        if (oc_hidden_) return true;
-        auto ro = resource(res, "XObject", name);
-        if (!ro || !ro->is(Kind::Stream)) return true;
-        Obj xo = *ro;
-        Obj sub = st_.get(xo, st_.intern("Subtype"));
-        if (sub.is(Kind::Name) && st_.name_str(sub.a) == "Image") return draw_image(xo, res);
-        if (!sub.is(Kind::Name) || st_.name_str(sub.a) != "Form") {
-            stats.skipped++;
-            return true;
-        }
-        plan_unsafe_ = true;  // form textures/sub-interpreters paint outside the deferred display list
-        plan_discard();
+    Result<bool> exec_form(const Obj &xo, const Obj &res, u32 depth) {
         if (depth >= 64) return fail(Err::Budget, "form nesting too deep");
         // Cycle guard: identify the form by its stream index in the store.
         i64 id = i64(xo.u);
@@ -7156,6 +7300,45 @@ private:
         gs_.pop_back();
         form_stack_.erase(id);
         return r;
+    }
+
+    // Replays a retained form op: re-establishes the inherited graphics state a fresh Do would have and
+    // re-executes the form through the same sub-interpretation path (so form textures, averages, patterns,
+    // images and nested forms are all decided again at the target scale).
+    Result<bool> replay_form(const PlanForm &pf) {
+        GState &G = g();
+        G.fill_n = pf.fill_n;
+        G.stroke_n = pf.stroke_n;
+        G.fill_conv = pf.fill_conv;
+        G.stroke_conv = pf.stroke_conv;
+        tm_ = pf.tm;
+        tm_pend_ = false;
+        return exec_form(pf.xo, pf.res, 0);
+    }
+
+    Result<bool> do_xobject(const Obj &res, Bytes name, u32 depth) {
+        if (oc_hidden_) return true;
+        auto ro = resource(res, "XObject", name);
+        if (!ro || !ro->is(Kind::Stream)) return true;
+        Obj xo = *ro;
+        Obj sub = st_.get(xo, st_.intern("Subtype"));
+        if (sub.is(Kind::Name) && st_.name_str(sub.a) == "Image") {
+            bool rec = plan_record_image(xo, res);
+            if (!rec && !replaying_) plan_mark_unsafe();
+            PlanSuppress guard(plan_suppress_);
+            return draw_image(xo, res);
+        }
+        if (!sub.is(Kind::Name) || st_.name_str(sub.a) != "Form") {
+            stats.skipped++;
+            return true;
+        }
+        // A form draw is recorded as a re-executable plan op when the inherited paint state fits PlanState
+        // (inherited pattern paints stay outside the form op).
+        bool rec = false;
+        if (!g().fill_pattern && !g().stroke_pattern) rec = plan_record_form(xo, res);
+        if (!rec && !replaying_) plan_mark_unsafe();
+        PlanSuppress guard(plan_suppress_);
+        return exec_form(xo, res, depth);
     }
 
     // Operators that never touch the canvas themselves, or only through the deferred paths.
@@ -7572,10 +7755,11 @@ Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &ba
         auto plan = in.snapshot_plan(base, cv.w, cv.h);
         if (plan) {
             if (tr)
-                fprintf(stderr, "plan: retained page (%zu ops: fill %llu stroke %llu text %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes)\n",
+                fprintf(stderr, "plan: retained page (%zu ops: fill %llu stroke %llu text %llu form %llu pat %llu image %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes)\n",
                         plan->ops.size(), (unsigned long long)plan->nfill, (unsigned long long)plan->nstroke,
-                        (unsigned long long)plan->ntext, (unsigned long long)plan->nclip, (unsigned long long)plan->nflush,
-                        plan->states.size(), plan->ctms.size(), plan->bytes);
+                        (unsigned long long)plan->ntext, (unsigned long long)plan->nform, (unsigned long long)plan->npat,
+                        (unsigned long long)plan->nimage, (unsigned long long)plan->nclip,
+                        (unsigned long long)plan->nflush, plan->states.size(), plan->ctms.size(), plan->bytes);
             const size_t pbytes = plan->bytes;
             doc.set_page_plan(pk, std::move(plan), pbytes);
         } else {
@@ -7619,10 +7803,11 @@ Result<RenderStats> draw_page_tile(Document &doc, const PageInfo &page, const Ma
         if (plan) {
             const size_t pbytes = plan->bytes;
             if (tr)
-                fprintf(stderr, "plan: retained page from tile record (%zu ops: fill %llu stroke %llu text %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes incl index)\n",
+                fprintf(stderr, "plan: retained page from tile record (%zu ops: fill %llu stroke %llu text %llu form %llu pat %llu image %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes incl index)\n",
                         plan->ops.size(), (unsigned long long)plan->nfill, (unsigned long long)plan->nstroke,
-                        (unsigned long long)plan->ntext, (unsigned long long)plan->nclip, (unsigned long long)plan->nflush,
-                        plan->states.size(), plan->ctms.size(), pbytes);
+                        (unsigned long long)plan->ntext, (unsigned long long)plan->nform, (unsigned long long)plan->npat,
+                        (unsigned long long)plan->nimage, (unsigned long long)plan->nclip,
+                        (unsigned long long)plan->nflush, plan->states.size(), plan->ctms.size(), pbytes);
             doc.set_page_plan(pk, plan, pbytes);
             if (!doc.page_plan(pk)) {
                 doc.set_plan_unretainable(pk, true);
