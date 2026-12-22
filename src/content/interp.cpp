@@ -2534,7 +2534,22 @@ public:
             }
             if (x0 == x1) { x0 -= 1e-6; x1 += 1e-6; }
             if (y0 == y1) { y0 -= 1e-6; y1 += 1e-6; }
-            ix.box[i] = PlanIndexOp{float(x0), float(y0), float(x1), float(y1)};
+            // Round outward: truncating toward zero can collapse the 1e-6 zero-width pad (e.g. at x = 100) or
+            // shrink narrow boxes at large coordinates until a tile selection misses the op.
+            auto rlo = [](double v) -> float {
+                float f = float(v);
+                return std::isfinite(f) && double(f) > v ? std::nextafter(f, -INFINITY) : f;
+            };
+            auto rhi = [](double v) -> float {
+                float f = float(v);
+                return std::isfinite(f) && double(f) < v ? std::nextafter(f, INFINITY) : f;
+            };
+            const float fx0 = rlo(x0), fy0 = rlo(y0), fx1 = rhi(x1), fy1 = rhi(y1);
+            if (!(std::isfinite(fx0) && std::isfinite(fy0) && std::isfinite(fx1) && std::isfinite(fy1))) {
+                ix.unfiltered = true;
+                return;
+            }
+            ix.box[i] = PlanIndexOp{fx0, fy0, fx1, fy1};
             gx0 = std::min(gx0, x0); gy0 = std::min(gy0, y0);
             gx1 = std::max(gx1, x1); gy1 = std::max(gy1, y1);
         };
@@ -2729,6 +2744,9 @@ public:
                 const size_t ci = size_t(cy) * size_t(ix.cols) + size_t(cx);
                 for (u32 k = ix.cell_off[ci]; k < ix.cell_off[ci + 1]; k++) test(ix.cell_ops[k]);
             }
+        // 2 only marks a candidate already tested during dedup; selection itself is a clean boolean.
+        for (u8 &v : sel)
+            if (v == 2) v = 0;
         return true;
     }
 
@@ -7788,6 +7806,15 @@ Result<RenderStats> draw_page_tile(Document &doc, const PageInfo &page, const Ma
     const u64 pk = page_obj_key(page.page);
     Rect tile{double(cv.view_x0()), double(cv.view_y0()), double(cv.view_x0() + cv.view_w()),
               double(cv.view_y0() + cv.view_h())};
+    // The full-page path draws nested-clip candidates with the nested renderer, not the painter interpreter.
+    // Recording a plan for them here would rasterise differently and a later full draw would replay that plan;
+    // run the same nested renderer on this viewport canvas instead (its decisions depend only on logical size).
+    if (!getenv("PARROCHA_NONESTED") && nested_candidate(doc, page)) {
+        Interp nin(doc, cv);
+        nin.retain_ = false;
+        auto r = nin.try_nested(page, base);
+        if (r && *r) return nin.stats;
+    }
     if (auto pv = doc.page_plan(pk)) {
         RenderStats st;
         if (Interp::replay_plan(doc, cv, base, pv, &st, &tile)) {
