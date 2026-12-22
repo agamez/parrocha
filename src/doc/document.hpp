@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "../filter/inflate.hpp"
 #include "../syntax/lexer.hpp"
@@ -94,6 +95,25 @@ public:
     // document and kept while they fit a byte budget. Null on a decoding error.
     std::shared_ptr<const std::vector<u8>> stream_data_shared(const Obj &stream);
 
+    // Large decoded-content cache (PARROCHA_INFLATECACHE=1; default off keeps all behavior unchanged).
+    // Entries are either decoded streams or a page's concatenated content (owned by the content interpreter),
+    // kept across draws up to a total budget (default 1024 MiB, PARROCHA_INFLATECACHE_MB overrides). Evicts the
+    // oldest entries when the budget would be exceeded; an entry larger than the budget is not cached.
+    struct DecodedBuf {
+        std::shared_ptr<const std::vector<u8>> vec;  // set for vector-backed entries (stream_data_shared)
+        std::shared_ptr<const void> owner;           // keeps p alive (vector or anonymous mapping)
+        const u8 *p = nullptr;
+        size_t n = 0;
+        Bytes bytes() const { return {p, n}; }
+    };
+    static bool inflate_cache_enabled();
+    std::shared_ptr<const DecodedBuf> decoded_cache_get(u64 key);
+    void decoded_cache_put(u64 key, std::shared_ptr<const DecodedBuf> buf);
+
+    // Retained per-page render plans (opaque, owned by the content interpreter; PARROCHA_RETAIN=1).
+    std::shared_ptr<void> page_plan(u64 key);
+    void set_page_plan(u64 key, std::shared_ptr<void> plan);
+
     const Obj &root() const { return root_; }
     i64 page_count() const { return page_count_; }
     Result<PageInfo> page(i64 index);  // 0-based
@@ -162,6 +182,12 @@ private:
     std::mutex shared_mu_;
     std::unordered_map<u64, std::shared_ptr<const std::vector<u8>>> shared_streams_;  // by data offset
     size_t shared_bytes_ = 0;
+    std::mutex decoded_mu_;
+    std::unordered_map<u64, std::shared_ptr<const DecodedBuf>> decoded_;
+    std::deque<u64> decoded_order_;  // insertion order (oldest evicted first)
+    size_t decoded_bytes_ = 0;
+    std::mutex plan_mu_;
+    std::unordered_map<u64, std::shared_ptr<void>> page_plans_;
     Obj trailer_;
     Obj root_, pages_root_;
     i64 page_count_ = 0;

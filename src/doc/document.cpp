@@ -812,9 +812,79 @@ Result<std::vector<u8>> Document::stream_data(const Obj &so, u64 max_out, bool p
     return decode_filters(file().sub(size_t(si.offset), size_t(si.length)), specs, max_out, partial);
 }
 
+bool Document::inflate_cache_enabled() {
+    return getenv("PARROCHA_INFLATECACHE") != nullptr;
+}
+
+static size_t inflate_cache_budget() {
+    static const size_t budget = [] {
+        size_t mb = 1024;  // default 1 GiB decoded content
+        if (const char *e = getenv("PARROCHA_INFLATECACHE_MB")) {
+            long v = atol(e);
+            if (v > 0) mb = size_t(v);
+        }
+        return mb << 20;
+    }();
+    return budget;
+}
+
+std::shared_ptr<const Document::DecodedBuf> Document::decoded_cache_get(u64 key) {
+    if (!inflate_cache_enabled()) return nullptr;
+    std::lock_guard<std::mutex> lk(decoded_mu_);
+    auto it = decoded_.find(key);
+    return it == decoded_.end() ? nullptr : it->second;
+}
+
+void Document::decoded_cache_put(u64 key, std::shared_ptr<const DecodedBuf> buf) {
+    if (!inflate_cache_enabled() || !buf || buf->n == 0 || buf->n > inflate_cache_budget()) return;
+    std::lock_guard<std::mutex> lk(decoded_mu_);
+    if (decoded_.count(key)) return;
+    while (decoded_bytes_ + buf->n > inflate_cache_budget() && !decoded_order_.empty()) {
+        const u64 old = decoded_order_.front();
+        decoded_order_.pop_front();
+        auto it = decoded_.find(old);
+        if (it != decoded_.end()) {
+            decoded_bytes_ -= it->second->n;
+            decoded_.erase(it);
+        }
+    }
+    decoded_[key] = buf;
+    decoded_order_.push_back(key);
+    decoded_bytes_ += buf->n;
+    if (getenv("PARROCHA_TRAZA"))
+        fprintf(stderr, "inflate cache: store %zu bytes (total %zu / %zu)\n", buf->n, decoded_bytes_, inflate_cache_budget());
+}
+
+std::shared_ptr<void> Document::page_plan(u64 key) {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    auto it = page_plans_.find(key);
+    return it == page_plans_.end() ? nullptr : it->second;
+}
+
+void Document::set_page_plan(u64 key, std::shared_ptr<void> plan) {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    if (plan) page_plans_[key] = std::move(plan);
+    else page_plans_.erase(key);
+}
+
 std::shared_ptr<const std::vector<u8>> Document::stream_data_shared(const Obj &so) {
     static const bool off = getenv("PARROCHA_NOFORMCACHE") != nullptr;
     const u64 key = st_.stream(so).offset;
+    if (!off && inflate_cache_enabled()) {
+        if (auto b = decoded_cache_get(key)) {
+            if (b->vec) return b->vec;
+        }
+        auto r = stream_data(so);
+        if (!r) return nullptr;
+        auto vec = std::make_shared<const std::vector<u8>>(std::move(*r));
+        auto buf = std::make_shared<DecodedBuf>();
+        buf->vec = vec;
+        buf->owner = vec;
+        buf->p = vec->data();
+        buf->n = vec->size();
+        decoded_cache_put(key, std::move(buf));
+        return vec;
+    }
     if (!off) {
         std::lock_guard<std::mutex> lk(shared_mu_);
         if (auto it = shared_streams_.find(key); it != shared_streams_.end()) return it->second;
