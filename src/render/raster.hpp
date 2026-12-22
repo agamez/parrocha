@@ -75,6 +75,7 @@ struct Canvas {
     // 5 Lighten, 6 ColorDodge, 7 ColorBurn, 8 HardLight, 9 SoftLight, 10 Difference, 11 Exclusion, 12 Hue,
     // 13 Saturation, 14 Color, 15 Luminosity. Against the (opaque) canvas backdrop.
     int blend = 0;
+    bool queue_small_fills = false;  // replay: queue short fills so rasterisation/painting parallelise
     float img_alpha = 1;  // constant opacity applied by paint_image (fill alpha /ca)
     void paint_shader(const SpanMask &m, const Shader &sh, float alpha, const SpanMask *clip);
     // dst = dst·(1 − α·cov·clip) + color·α·cov·clip.
@@ -112,6 +113,7 @@ private:
         float c[3];
         float a;
         std::shared_ptr<SpanMask> clip;
+        bool isolated = false;  // queued short fill that a fresh render would paint inline: never join a colour run
     };
     std::vector<QFill> q_;
     size_t q_pts_ = 0;

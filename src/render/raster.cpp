@@ -946,13 +946,14 @@ void Canvas::fill(const Polys &p, Rule rule, const float color[3], float alpha, 
     const bool joins = !q_.empty() ? std::memcmp(q_.back().c, color, sizeof q_.back().c) == 0
                                    : std::memcmp(last_small_c_, color, sizeof last_small_c_) == 0;
     std::memcpy(last_small_c_, color, sizeof last_small_c_);
-    if (off || (!(rows >= 24) && !joins) || cpu_count() < 2) {
+    const bool would_queue = (rows >= 24) || joins;
+    if (off || (!would_queue && !queue_small_fills) || cpu_count() < 2) {
         if (!q_.empty()) drain();
         SpanMask m = rasterize(p, rule, w, h);
         paint(m, color, alpha, clip.get());
         return;
     }
-    q_.push_back(QFill{p, rule, {color[0], color[1], color[2]}, alpha, clip});
+    q_.push_back(QFill{p, rule, {color[0], color[1], color[2]}, alpha, clip, queue_small_fills && !would_queue});
     q_pts_ += p.pts.size();
     if (q_.size() >= 1024 || q_pts_ >= (size_t(1) << 22)) drain();
 }
@@ -970,15 +971,21 @@ void Canvas::drain() {
         SpanMask m = rasterize(q[i].p, q[i].rule, w, h);
         masks[i] = q[i].clip && !m.empty() ? intersect(m, *q[i].clip) : std::move(m);
     };
-    unsigned nt = std::min<unsigned>({cpu_count(), 32u, unsigned(n)});
-    if (nt <= 1) {
+    unsigned ntr = std::min<unsigned>({cpu_count(), 32u, unsigned(n)});
+    if (ntr <= 1) {
         for (size_t i = 0; i < n; i++) one(i);
     } else {
         std::atomic<size_t> next{0};
-        Pool::get().parallel_for(int(nt), [&](int) {
+        Pool::get().parallel_for(int(ntr), [&](int) {
             for (size_t i; (i = next.fetch_add(1)) < n;) one(i);
         });
     }
+    u64 total_rows = 0;
+    for (const QFill &f : q) {
+        double r = std::fmin(f.p.bbox.y1, double(h)) - std::fmax(f.p.bbox.y0, 0.0);
+        if (r > 0) total_rows += u64(r);
+    }
+    const unsigned ntp = std::min<unsigned>({cpu_count(), 32u, std::max<unsigned>(unsigned(n), unsigned(total_rows / 16))});
     const double dt1 = tr ? now() : 0;
     struct DT { bool on; double t0, t1; size_t n; ~DT() { if (on) fprintf(stderr, "drain %zu fills: raster %.4fs, paint %.4fs\n", n, t1 - t0, now() - t1); } } dtr{tr, dt0, dt1, n};
     // Paint in queue order; rows are independent, so row bands paint in parallel with the same result.
@@ -988,7 +995,10 @@ void Canvas::drain() {
     static const bool noseam = getenv("PARROCHA_NOSEAMLESS") != nullptr;
     std::vector<size_t> run_end(n);
     for (size_t i = n; i-- > 0;)
-        run_end[i] = i + 1 < n && !noseam && std::memcmp(q[i].c, q[i + 1].c, sizeof q[i].c) == 0 ? run_end[i + 1] : i + 1;
+        run_end[i] = i + 1 < n && !noseam && !q[i].isolated && !q[i + 1].isolated &&
+                             std::memcmp(q[i].c, q[i + 1].c, sizeof q[i].c) == 0
+                         ? run_end[i + 1]
+                         : i + 1;
     auto band = [&](int ya, int yb) {
         std::vector<float> sc, sa, pr;  // per row: Σ coverage, Σ coverage·alpha, Π(1 − coverage·alpha)
         std::vector<i32> cx0, cx1, ctouch;
@@ -1061,13 +1071,13 @@ void Canvas::drain() {
             i = j;
         }
     };
-    if (nt <= 1) {
+    if (ntp <= 1) {
         band(0, h);
         return;
     }
-    const int nb = int(nt) * 4;
+    const int nb = int(ntp) * 4;
     std::atomic<int> nextb{0};
-    Pool::get().parallel_for(int(nt), [&](int) {
+    Pool::get().parallel_for(int(ntp), [&](int) {
         for (int k; (k = nextb.fetch_add(1)) < nb;) band(int(i64(h) * k / nb), int(i64(h) * (k + 1) / nb));
     });
 }
