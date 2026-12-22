@@ -371,6 +371,31 @@ static std::string form_pdf() {
     return assemble_pdf(objs);
 }
 
+// Two pages filling paths with nested tiling patterns.
+static std::string pattern_pdf() {
+    const std::string p1 = "/Pattern cs /P2 scn 0 0 20 20 re f 0 0.2 0.8 rg 0 0 10 10 re f\n";
+    const std::string p2 = "0.9 0.1 0.2 rg 0 0 5 5 re f\n";
+    const std::string c1 = "/Pattern cs /P1 scn 0 0 100 100 re f 0 0 0 rg 120 20 20 20 re f\n";
+    const std::string c2 = "/Pattern cs /P1 scn 30 30 140 140 re f 1 0 0 rg 10 10 10 10 re f\n";
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    objs.push_back("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R "
+                   "/Resources << /Pattern << /P1 7 0 R >> >> >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R "
+                   "/Resources << /Pattern << /P1 7 0 R >> >> >>");
+    objs.push_back(stream_obj("", c1));
+    objs.push_back(stream_obj("", c2));
+    objs.push_back(stream_obj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 "
+                              "/BBox [0 0 20 20] /XStep 20 /YStep 20 /Matrix [1 0 0 1 0 0] "
+                              "/Resources << /Pattern << /P2 8 0 R >> >>",
+                              p1));
+    objs.push_back(stream_obj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 "
+                              "/BBox [0 0 5 5] /XStep 5 /YStep 5 /Matrix [1 0 0 1 0 0] /Resources << >>",
+                              p2));
+    return assemble_pdf(objs);
+}
+
 // Shared helper for the form/pattern/image retention tests: flags OFF reference at 64 and 96, then flags ON
 // interprets once per page and replays each page byte-identically at the same scale and across scales.
 static void retained_op_roundtrip(const std::string &pdf, const char *tag) {
@@ -441,6 +466,7 @@ static void retained_op_roundtrip(const std::string &pdf, const char *tag) {
 }
 
 static void retained_form() { retained_op_roundtrip(form_pdf(), "form"); }
+static void retained_pattern() { retained_op_roundtrip(pattern_pdf(), "pattern"); }
 
 // Larger multi-page vector PDF for the cross-page plan LRU test: each page has `fills` small rects with
 // distinct colours so the recorded plan has many distinct states.
@@ -644,6 +670,7 @@ int main() {
     inflate_tests();
     retained_plan();
     retained_form();
+    retained_pattern();
     tile_render();
     plan_lru();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
