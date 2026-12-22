@@ -97,4 +97,7 @@ if(PARROCHA_BUILD_TOOLS)
   target_link_libraries(parrocha PRIVATE parrocha_core)
   add_executable(parrocha_tests tests/tests.cpp)
   target_link_libraries(parrocha_tests PRIVATE parrocha_core)
+  # Dev-only cross-scale driver for the retained-plan / decoded-content cache (not used by the arena adapter).
+  add_executable(scale_driver tools/scale_driver.cpp)
+  target_link_libraries(scale_driver PRIVATE parrocha_core)
 endif()

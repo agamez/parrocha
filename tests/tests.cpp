@@ -6,8 +6,13 @@
 #include "../src/syntax/lexer.hpp"
 #include "../src/content/tokpipe.hpp"
 #include "../src/func/type4.hpp"
+#include "../src/api/render.hpp"
+#include "../src/content/interp.hpp"
+#include <cstdlib>
 #include <random>
 #include <string>
+#include <vector>
+#include <unistd.h>
 
 using namespace parrocha;
 
@@ -217,6 +222,89 @@ static void type4_mod_chain() {
     }
 }
 
+// A tiny two-page vector PDF (uncompressed content streams) written to a temp file.
+static std::string tiny_pdf() {
+    std::string c1 = "1 0 0 rg 10 10 60 60 re f\n"
+                     "0 0.4 0.8 rg 100 100 80 60 re f\n"
+                     "0.2 0.8 0.2 rg 30 120 m 120 180 l 170 140 l f\n";
+    for (int i = 0; i < 120; i++) {
+        int x = 5 + (i * 13) % 170, y = 5 + (i * 29) % 170;
+        c1 += std::to_string(x) + " " + std::to_string(y) + " 7 5 re f\n";
+    }
+    c1 += "0 0 0 RG 2 w 5 5 m 180 170 l 180 20 l S\n";
+    std::string c2 = "0.8 0 0 rg 20 20 150 150 re f\n";
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    objs.push_back("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R /Resources << >> >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R /Resources << >> >>");
+    objs.push_back("<< /Length " + std::to_string(c1.size()) + " >>\nstream\n" + c1 + "endstream");
+    objs.push_back("<< /Length " + std::to_string(c2.size()) + " >>\nstream\n" + c2 + "endstream");
+    std::string out = "%PDF-1.4\n";
+    std::vector<size_t> offs;
+    for (size_t i = 0; i < objs.size(); i++) {
+        offs.push_back(out.size());
+        out += std::to_string(i + 1) + " 0 obj\n" + objs[i] + "\nendobj\n";
+    }
+    size_t xref = out.size();
+    out += "xref\n0 " + std::to_string(objs.size() + 1) + "\n";
+    out += "0000000000 65535 f \n";
+    for (size_t o : offs) {
+        char b[32];
+        snprintf(b, sizeof b, "%010zu 00000 n \n", o);
+        out += b;
+    }
+    out += "trailer\n<< /Size " + std::to_string(objs.size() + 1) + " /Root 1 0 R >>\nstartxref\n" +
+           std::to_string(xref) + "\n%%EOF\n";
+    return out;
+}
+
+static void retained_plan() {
+    const std::string pdf = tiny_pdf();
+    char path[] = "/tmp/parrocha_plan_test_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(write(fd, pdf.data(), pdf.size()) == ssize_t(pdf.size()));
+    close(fd);
+
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_INFLATECACHE");
+    auto doc0 = Document::open(path);
+    CHECK(doc0 && (*doc0)->page_count() == 2);
+    if (!doc0) { unlink(path); return; }
+    auto p0 = (*doc0)->page(0);
+    CHECK(p0.has_value());
+    if (!p0) { unlink(path); return; }
+    auto off = render_page(**doc0, *p0, 64);
+    CHECK(off.has_value());
+    if (!off) { unlink(path); return; }
+
+    setenv("PARROCHA_RETAIN", "1", 1);
+    setenv("PARROCHA_INFLATECACHE", "1", 1);
+    auto doc = Document::open(path);
+    CHECK(doc.has_value());
+    if (!doc) { unlink(path); return; }
+    auto page = (*doc)->page(0);
+    CHECK(page.has_value());
+    if (!page) { unlink(path); return; }
+    const u64 i0 = plan_interpret_count(), r0 = plan_replay_count();
+    auto first = render_page(**doc, *page, 64);
+    CHECK(first.has_value());
+    if (!first) { unlink(path); return; }
+    CHECK(first->w == off->w && first->h == off->h && first->rgb.size() == off->rgb.size());
+    CHECK(first->rgb == off->rgb);  // flags ON first render matches flags OFF
+    const u64 i1 = plan_interpret_count(), r1 = plan_replay_count();
+    CHECK(i1 == i0 + 1 && r1 == r0);  // first draw interpreted, no plan replay yet
+    auto second = render_page(**doc, *page, 64);
+    CHECK(second.has_value());
+    if (!second) { unlink(path); return; }
+    CHECK(second->rgb == first->rgb);  // same-scale re-render is byte-identical
+    const u64 i2 = plan_interpret_count(), r2 = plan_replay_count();
+    CHECK(i2 == i1 && r2 == r1 + 1);  // second draw replayed the retained plan without re-interpreting
+    unlink(path);
+}
+
 int main() {
     type4_mod_chain();
     token_pipe();
@@ -224,6 +312,7 @@ int main() {
     lexer_numbers();
     lexer();
     inflate_tests();
+    retained_plan();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;
 }
