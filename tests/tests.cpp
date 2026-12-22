@@ -279,6 +279,9 @@ static void retained_plan() {
     auto off = render_page(**doc0, *p0, 64);
     CHECK(off.has_value());
     if (!off) { unlink(path); return; }
+    auto off96 = render_page(**doc0, *p0, 96);
+    CHECK(off96.has_value());
+    if (!off96) { unlink(path); return; }
 
     setenv("PARROCHA_RETAIN", "1", 1);
     setenv("PARROCHA_INFLATECACHE", "1", 1);
@@ -302,6 +305,22 @@ static void retained_plan() {
     CHECK(second->rgb == first->rgb);  // same-scale re-render is byte-identical
     const u64 i2 = plan_interpret_count(), r2 = plan_replay_count();
     CHECK(i2 == i1 && r2 == r1 + 1);  // second draw replayed the retained plan without re-interpreting
+
+    // Cross-scale replay: a different canvas size reuses the same scale-independent plan and produces bytes
+    // identical to a fresh render at the target size (LOD, flattening and clips re-evaluated at the new scale).
+    auto third = render_page(**doc, *page, 96);
+    CHECK(third.has_value());
+    if (!third) { unlink(path); return; }
+    CHECK(third->w == off96->w && third->h == off96->h && third->rgb == off96->rgb);
+    const u64 i3 = plan_interpret_count(), r3 = plan_replay_count();
+    CHECK(i3 == i2 && r3 == r2 + 1);  // cross-scale draw replayed, no re-interpretation
+    // Replaying back at the original size still matches the original bytes.
+    auto fourth = render_page(**doc, *page, 64);
+    CHECK(fourth.has_value());
+    if (!fourth) { unlink(path); return; }
+    CHECK(fourth->rgb == first->rgb);
+    const u64 i4 = plan_interpret_count(), r4 = plan_replay_count();
+    CHECK(i4 == i3 && r4 == r3 + 1);
     unlink(path);
 }
 
