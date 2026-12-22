@@ -50,7 +50,18 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H);
 SpanMask intersect(const SpanMask &a, const SpanMask &b);
 
 struct Canvas {
-    int w = 0, h = 0;
+    int w = 0, h = 0;  // logical content dimensions (the page/group raster grid)
+    // Optional storage viewport: the canvas only stores pixels [vx0, vx0+vx) x [vy0, vy0+vy) of the logical
+    // grid, but every coordinate passed to Canvas stays in the logical grid, so all rasterisation, clipping
+    // and LOD decisions are identical to a full-size canvas and painting is simply restricted to the view.
+    int vx0 = 0, vy0 = 0, vx = 0, vy = 0;
+    int out_w() const { return vx; }
+    int out_h() const { return vy; }
+    int view_x0() const { return vx0; }
+    int view_y0() const { return vy0; }
+    int view_w() const { return vx; }
+    int view_h() const { return vy; }
+    bool has_viewport() const { return vx0 != 0 || vy0 != 0 || vx != w || vy != h; }
     // Allocator that leaves elements uninitialised (pages are only touched when written).
     template <class T>
     struct NoInit : std::allocator<T> {
@@ -65,7 +76,7 @@ struct Canvas {
     std::vector<float, NoInit<float>> rgb;
     std::vector<float, NoInit<float>> alpha;  // only for transparent canvases (pattern tiles); empty for pages
 
-    Canvas(int w_, int h_, bool transparent = false);
+    Canvas(int w_, int h_, bool transparent = false, int vx0_ = 0, int vy0_ = 0, int vx_ = -1, int vy_ = -1);
     ~Canvas();
     Canvas(const Canvas &) = delete;
     Canvas &operator=(const Canvas &) = delete;

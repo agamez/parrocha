@@ -420,9 +420,14 @@ SpanMask intersect(const SpanMask &a, const SpanMask &b) {
     return m;
 }
 
-Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)) {
+Canvas::Canvas(int w_, int h_, bool transparent, int vx0_, int vy0_, int vx_, int vy_) : w(w_), h(h_) {
+    vx0 = std::clamp(vx0_, 0, w_);
+    vy0 = std::clamp(vy0_, 0, h_);
+    vx = std::clamp(vx_ < 0 ? w_ - vx0 : vx_, 0, w_ - vx0);
+    vy = std::clamp(vy_ < 0 ? h_ - vy0 : vy_, 0, h_ - vy0);
+    def_.resize(size_t(vy));
     if (transparent) {
-        const size_t n = size_t(w_) * size_t(h_);
+        const size_t n = size_t(vx) * size_t(vy);
         static const bool no_pzero = getenv("PARROCHA_NOPZERO") != nullptr;
         if (!no_pzero && n >= (size_t(1) << 18) && cpu_count() > 1) {
             // Large textures and groups: zeroed in parallel, so their fresh pages fault in on many threads.
@@ -441,10 +446,10 @@ Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)
             alpha.assign(n, 0.f);
         }
     } else {
-        rgb.resize(size_t(w_) * size_t(h_) * 3);  // uninitialised: every row is a deferred white run
+        rgb.resize(size_t(vx) * size_t(vy) * 3);  // uninitialised: every row is a deferred white run
         for (Deferred &d : def_) {
-            d.x0 = 0;
-            d.x1 = w_;
+            d.x0 = vx0;
+            d.x1 = vx0 + vx;
             d.c[0] = d.c[1] = d.c[2] = 1.f;
         }
 #if defined(__linux__) && defined(MADV_POPULATE_WRITE)
@@ -492,23 +497,42 @@ Canvas::~Canvas() {
 }
 
 void Canvas::materialize(int y, i32 a, i32 b) {
-    const Deferred &d = def_[size_t(y)];
+    const size_t ly = size_t(y - vy0);
+    const Deferred &d = def_[ly];
     a = std::max(a, d.x0);
     b = std::min(b, d.x1);
     if (b <= a) return;
-    float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(a)) * 3;
+    float *p = rgb.data() + (ly * size_t(vx) + size_t(a - vx0)) * 3;
     for (i32 x = a; x < b; x++, p += 3) {
         p[0] = d.c[0];
         p[1] = d.c[1];
         p[2] = d.c[2];
     }
-    if (!alpha.empty()) std::fill_n(alpha.begin() + i64(size_t(y) * size_t(w) + size_t(a)), b - a, 1.f);
+    if (!alpha.empty()) std::fill_n(alpha.begin() + i64(ly * size_t(vx) + size_t(a - vx0)), b - a, 1.f);
 }
 
 void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], float ga) {
     static const bool nopaint = getenv("PARROCHA_NOPAINT") != nullptr;  // profiling aid
     if (nopaint) return;
-    Deferred &d = def_[size_t(y)];
+    if (y < vy0 || y >= vy0 + vy) return;
+    const size_t ly = size_t(y - vy0);
+    Deferred &d = def_[ly];
+    thread_local std::vector<Span> view_spans;
+    if (has_viewport()) {
+        bool allin = true;
+        const i32 xlo = vx0, xhi = vx0 + vx;
+        for (const Span &s : spans)
+            if (s.x0 < xlo || s.x1 > xhi) { allin = false; break; }
+        if (!allin) {
+            view_spans.clear();
+            view_spans.reserve(spans.size());
+            for (const Span &s : spans) {
+                i32 a = std::max(s.x0, xlo), b = std::min(s.x1, xhi);
+                if (b > a) view_spans.push_back(Span{a, b, s.a});
+            }
+            spans = view_spans;
+        }
+    }
     static const bool nomerge = getenv("PARROCHA_NOSOLIDMERGE") != nullptr;
     for (size_t k = 0; k < spans.size(); k++) {
         Span s = spans[k];
@@ -534,13 +558,13 @@ void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], f
         if (!nodefblend && alpha.empty() && d.x1 > d.x0 && s.x0 <= d.x0 && s.x1 >= d.x1) {
             // The span covers the whole deferred run with one coverage: the run stays deferred, its colour
             // blended once (the same arithmetic as each of its pixels); only the span's pixels outside it are written.
-            float *p = rgb.data() + size_t(y) * size_t(w) * 3;
+            float *p = rgb.data() + ly * size_t(vx) * 3;
             for (i32 x = s.x0; x < d.x0; x++) {
-                float *q = p + size_t(x) * 3;
+                float *q = p + size_t(x - vx0) * 3;
                 q[0] += (col[0] - q[0]) * c; q[1] += (col[1] - q[1]) * c; q[2] += (col[2] - q[2]) * c;
             }
             for (i32 x = d.x1; x < s.x1; x++) {
-                float *q = p + size_t(x) * 3;
+                float *q = p + size_t(x - vx0) * 3;
                 q[0] += (col[0] - q[0]) * c; q[1] += (col[1] - q[1]) * c; q[2] += (col[2] - q[2]) * c;
             }
             d.c[0] += (col[0] - d.c[0]) * c;
@@ -560,10 +584,10 @@ void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], f
                 d.x0 = ob;
             }
         }
-        float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(s.x0)) * 3;
+        float *p = rgb.data() + (ly * size_t(vx) + size_t(s.x0 - vx0)) * 3;
         if (!alpha.empty()) {
-            float *al = alpha.data() + size_t(y) * size_t(w);
-            for (i32 x = s.x0; x < s.x1; x++) al[x] += (1.f - al[x]) * c;
+            float *al = alpha.data() + ly * size_t(vx);
+            for (i32 x = s.x0; x < s.x1; x++) al[x - vx0] += (1.f - al[x - vx0]) * c;
         }
         if (c >= SOLID) {
             for (i32 x = s.x0; x < s.x1; x++, p += 3) {
@@ -596,7 +620,7 @@ void Canvas::paint_dust(const DustRec *recs, size_t n, const float col[3], float
         const int ix0 = int(std::floor(r.x0)), iy0 = int(std::floor(r.y0));
         for (int yy = iy0; yy <= iy0 + 1; yy++) {
             const double oy = std::min(by1, double(yy + 1)) - std::max(r.y0, double(yy));
-            if (oy <= 0 || yy < 0 || yy >= h) continue;
+            if (oy <= 0 || yy < vy0 || yy >= vy0 + vy) continue;
             const bool row_in_clip = !clip || (yy >= clip->y0 && yy < clip->y0 + clip->h);
             std::span<const Span> csp;
             if (clip && row_in_clip) csp = clip->at_row(yy);
@@ -604,7 +628,7 @@ void Canvas::paint_dust(const DustRec *recs, size_t n, const float col[3], float
             int ns = 0;
             for (int xx = ix0; xx <= ix0 + 1; xx++) {
                 const double ox = std::min(bx1, double(xx + 1)) - std::max(r.x0, double(xx));
-                if (ox <= 0 || xx < 0 || xx >= w) continue;
+                if (ox <= 0 || xx < vx0 || xx >= vx0 + vx) continue;
                 float cov = float(std::min(1.0, ox * oy * r.inv));
                 if (clip) {
                     if (!row_in_clip) continue;
@@ -616,9 +640,10 @@ void Canvas::paint_dust(const DustRec *recs, size_t n, const float col[3], float
                 if (cov > 0) sp[ns++] = Span{xx, xx + 1, cov};
             }
             if (!ns) continue;
-            Deferred &d = def_[size_t(yy)];
-            float *const rowp = rgbp + size_t(yy) * size_t(w) * 3;
-            float *const rowal = has_alpha ? alpha.data() + size_t(yy) * size_t(w) : nullptr;
+            const size_t ly = size_t(yy - vy0);
+            Deferred &d = def_[ly];
+            float *const rowp = rgbp + ly * size_t(vx) * 3;
+            float *const rowal = has_alpha ? alpha.data() + ly * size_t(vx) : nullptr;
             for (int k = 0; k < ns; k++) {
                 Span s = sp[k];
                 float c = s.a * ga;
@@ -638,11 +663,11 @@ void Canvas::paint_dust(const DustRec *recs, size_t n, const float col[3], float
                 }
                 if (!nodefblend && !has_alpha && d.x1 > d.x0 && s.x0 <= d.x0 && s.x1 >= d.x1) {
                     for (i32 x = s.x0; x < d.x0; x++) {
-                        float *q = rowp + size_t(x) * 3;
+                        float *q = rowp + size_t(x - vx0) * 3;
                         q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
                     }
                     for (i32 x = d.x1; x < s.x1; x++) {
-                        float *q = rowp + size_t(x) * 3;
+                        float *q = rowp + size_t(x - vx0) * 3;
                         q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
                     }
                     d.c[0] += (c0 - d.c[0]) * c;
@@ -661,9 +686,9 @@ void Canvas::paint_dust(const DustRec *recs, size_t n, const float col[3], float
                         d.x0 = ob;
                     }
                 }
-                float *p = rowp + size_t(s.x0) * 3;
+                float *p = rowp + size_t(s.x0 - vx0) * 3;
                 if (has_alpha) {
-                    for (i32 x = s.x0; x < s.x1; x++) rowal[x] += (1.f - rowal[x]) * c;
+                    for (i32 x = s.x0; x < s.x1; x++) rowal[x - vx0] += (1.f - rowal[x - vx0]) * c;
                 }
                 if (c >= SOLID) {
                     for (i32 x = s.x0; x < s.x1; x++, p += 3) {
@@ -692,27 +717,30 @@ void Canvas::paint_dust_spans(const DustSpan *spans, size_t n, const float col[3
     for (size_t i = 0; i < n; i++) {
         const DustSpan &ds = spans[i];
         const i32 y = ds.y;
-        if (y < 0 || y >= h) continue;
+        if (y < vy0 || y >= vy0 + vy) continue;
+        i32 x0 = std::max(ds.x0, vx0), x1 = std::min(ds.x1, vx0 + vx);
+        if (x1 <= x0) continue;
         const float c = ds.a * ga;
-        Deferred &d = def_[size_t(y)];
-        float *const rowp = rgbp + size_t(y) * size_t(w) * 3;
-        if (c >= SOLID && ds.x1 - ds.x0 >= 2) {
+        const size_t ly = size_t(y - vy0);
+        Deferred &d = def_[ly];
+        float *const rowp = rgbp + ly * size_t(vx) * 3;
+        if (c >= SOLID && x1 - x0 >= 2) {
             if (d.x1 > d.x0) {
-                materialize(y, d.x0, ds.x0);
-                materialize(y, ds.x1, d.x1);
+                materialize(y, d.x0, x0);
+                materialize(y, x1, d.x1);
             }
-            d.x0 = ds.x0;
-            d.x1 = ds.x1;
+            d.x0 = x0;
+            d.x1 = x1;
             d.c[0] = c0; d.c[1] = c1; d.c[2] = c2;
             continue;
         }
-        if (!nodefblend && !has_alpha && d.x1 > d.x0 && ds.x0 <= d.x0 && ds.x1 >= d.x1) {
-            for (i32 x = ds.x0; x < d.x0; x++) {
-                float *q = rowp + size_t(x) * 3;
+        if (!nodefblend && !has_alpha && d.x1 > d.x0 && x0 <= d.x0 && x1 >= d.x1) {
+            for (i32 x = x0; x < d.x0; x++) {
+                float *q = rowp + size_t(x - vx0) * 3;
                 q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
             }
-            for (i32 x = d.x1; x < ds.x1; x++) {
-                float *q = rowp + size_t(x) * 3;
+            for (i32 x = d.x1; x < x1; x++) {
+                float *q = rowp + size_t(x - vx0) * 3;
                 q[0] += (c0 - q[0]) * c; q[1] += (c1 - q[1]) * c; q[2] += (c2 - q[2]) * c;
             }
             d.c[0] += (c0 - d.c[0]) * c;
@@ -720,8 +748,8 @@ void Canvas::paint_dust_spans(const DustSpan *spans, size_t n, const float col[3
             d.c[2] += (c2 - d.c[2]) * c;
             continue;
         }
-        if (d.x1 > d.x0 && ds.x0 < d.x1 && ds.x1 > d.x0) {
-            i32 oa = std::max(ds.x0, d.x0), ob = std::min(ds.x1, d.x1);
+        if (d.x1 > d.x0 && x0 < d.x1 && x1 > d.x0) {
+            i32 oa = std::max(x0, d.x0), ob = std::min(x1, d.x1);
             materialize(y, oa, ob);
             if (oa - d.x0 >= d.x1 - ob) {
                 materialize(y, ob, d.x1);
@@ -731,17 +759,17 @@ void Canvas::paint_dust_spans(const DustSpan *spans, size_t n, const float col[3
                 d.x0 = ob;
             }
         }
-        float *p = rowp + size_t(ds.x0) * 3;
+        float *p = rowp + size_t(x0 - vx0) * 3;
         if (has_alpha) {
-            float *al = alpha.data() + size_t(y) * size_t(w);
-            for (i32 x = ds.x0; x < ds.x1; x++) al[x] += (1.f - al[x]) * c;
+            float *al = alpha.data() + ly * size_t(vx);
+            for (i32 x = x0; x < x1; x++) al[x - vx0] += (1.f - al[x - vx0]) * c;
         }
         if (c >= SOLID) {
-            for (i32 x = ds.x0; x < ds.x1; x++, p += 3) {
+            for (i32 x = x0; x < x1; x++, p += 3) {
                 p[0] = c0; p[1] = c1; p[2] = c2;
             }
         } else {
-            for (i32 x = ds.x0; x < ds.x1; x++, p += 3) {
+            for (i32 x = x0; x < x1; x++, p += 3) {
                 p[0] += (c0 - p[0]) * c;
                 p[1] += (c1 - p[1]) * c;
                 p[2] += (c2 - p[2]) * c;
@@ -805,26 +833,30 @@ void blend_px(int mode, const float *b, const float *s, float *o) {
 }  // namespace
 
 void Canvas::shade_row(int y, std::span<const Span> spans, const Shader &sh, float ga) {
-    Deferred &d = def_[size_t(y)];
+    if (y < vy0 || y >= vy0 + vy) return;
+    const size_t ly = size_t(y - vy0);
+    Deferred &d = def_[ly];
     thread_local std::vector<float> sbuf_;  // rows may shade in parallel
     for (const Span &s : spans) {
-        if (d.x1 > d.x0 && s.x0 < d.x1 && s.x1 > d.x0) {  // per-pixel colours: write the deferred run out
+        const i32 x0 = std::max(s.x0, vx0), x1 = std::min(s.x1, vx0 + vx);
+        if (x1 <= x0) continue;
+        if (d.x1 > d.x0 && x0 < d.x1 && x1 > d.x0) {  // per-pixel colours: write the deferred run out
             materialize(y, d.x0, d.x1);
             d.x1 = d.x0;
         }
         sbuf_.resize(size_t(s.x1 - s.x0) * 4);
         sh(y, s.x0, s.x1, sbuf_.data());
         float c = s.a * ga;
-        float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(s.x0)) * 3;
-        float *al = alpha.empty() ? nullptr : alpha.data() + size_t(y) * size_t(w);
-        for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+        float *p = rgb.data() + (ly * size_t(vx) + size_t(x0 - vx0)) * 3;
+        float *al = alpha.empty() ? nullptr : alpha.data() + ly * size_t(vx);
+        for (i32 x = x0; x < x1; x++, p += 3) {
             const float *q = sbuf_.data() + size_t(x - s.x0) * 4;  // premultiplied
             float bl[4];
             if (blend && q[3] > 0) {
                 const float src[3] = {q[0] / q[3], q[1] / q[3], q[2] / q[3]};
                 // ISO 32000 §11.3.6: the blend acts only where the backdrop has coverage:
                 // mixed = (1 − αb)·Cs + αb·B(Cb, Cs), with Cb the backdrop colour (un-premultiplied).
-                const float ab = al ? al[x] : 1.f;
+                const float ab = al ? al[x - vx0] : 1.f;
                 if (ab >= 1.f) blend_px(blend, p, src, bl);
                 else if (ab > 0.f) {
                     const float cb[3] = {p[0] / ab, p[1] / ab, p[2] / ab};
@@ -840,7 +872,7 @@ void Canvas::shade_row(int y, std::span<const Span> spans, const Shader &sh, flo
             p[0] = p[0] * k + q[0] * c;
             p[1] = p[1] * k + q[1] * c;
             p[2] = p[2] * k + q[2] * c;
-            if (al) al[x] = al[x] * k + q[3] * c;
+            if (al) al[x - vx0] = al[x - vx0] * k + q[3] * c;
         }
     }
 }
@@ -851,17 +883,23 @@ void Canvas::paint_shader(const SpanMask &m0, const Shader &sh, float ga, const 
     SpanMask xm;
     const SpanMask &m = clip ? (xm = intersect(m0, *clip), xm) : m0;
     // Rows are independent (each touches only its own canvas row): large areas shade in parallel.
+    const int r0 = std::max(0, vy0 - m.y0), r1 = std::min(m.h, vy0 + vy - m.y0);
+    if (r1 <= r0) return;
     u64 px = 0;
     for (const Span &sp : m.spans) px += u64(sp.x1 - sp.x0);
-    unsigned nt = std::max(1u, std::min({cpu_count(), 32u, unsigned(px / 16384 + 1), unsigned(m.h)}));
+    const int rows = r1 - r0;
+    unsigned nt = std::max(1u, std::min({cpu_count(), 32u, unsigned(px / 16384 + 1), unsigned(rows)}));
     if (nt == 1) {
-        for (int r = 0; r < m.h; r++) shade_row(m.y0 + r, m.at_row(m.y0 + r), sh, ga);
+        for (int r = r0; r < r1; r++) shade_row(m.y0 + r, m.at_row(m.y0 + r), sh, ga);
         return;
     }
     std::atomic<int> next{0};
     auto work = [&]() {
-        for (int r; (r = next.fetch_add(4)) < m.h;)
-            for (int k = r; k < std::min(m.h, r + 4); k++) shade_row(m.y0 + k, m.at_row(m.y0 + k), sh, ga);
+        for (int r; (r = next.fetch_add(4)) < rows;)
+            for (int k = r; k < std::min(rows, r + 4); k++) {
+                const int y = m.y0 + r0 + k;
+                shade_row(y, m.at_row(y), sh, ga);
+            }
     };
     Pool::get().parallel_for(int(nt), [&](int) { work(); });
 }
@@ -870,11 +908,57 @@ void Canvas::paint(const SpanMask &m, const float color[3], float alpha, const S
     if (!q_.empty()) drain();
     if (m.empty() || !(alpha > 0.f)) return;
     if (clip) {
+        if (has_viewport()) {
+            // Same min(a,b) intersection as intersect(), restricted to the storage viewport.
+            const int y0 = std::max({m.y0, clip->y0, vy0});
+            const int y1 = std::min({m.y0 + m.h, clip->y0 + clip->h, vy0 + vy});
+            const i32 xlo = vx0, xhi = vx0 + vx;
+            thread_local std::vector<Span> row;
+            for (int y = y0; y < y1; y++) {
+                auto ra = m.at_row(y), rb = clip->at_row(y);
+                auto a0 = std::lower_bound(ra.begin(), ra.end(), xlo,
+                                           [](const Span &s, i32 x) { return s.x1 <= x; });
+                auto b0 = std::lower_bound(rb.begin(), rb.end(), xlo,
+                                           [](const Span &s, i32 x) { return s.x1 <= x; });
+                size_t i = size_t(a0 - ra.begin()), j = size_t(b0 - rb.begin());
+                row.clear();
+                while (i < ra.size() && j < rb.size()) {
+                    if (ra[i].x0 >= xhi && rb[j].x0 >= xhi) break;
+                    i32 x0 = std::max({ra[i].x0, rb[j].x0, xlo}), x1 = std::min({ra[i].x1, rb[j].x1, xhi});
+                    if (x1 > x0) {
+                        float v = std::min(ra[i].a, rb[j].a);
+                        if (v > 0.f) {
+                            if (!row.empty() && row.back().x1 == x0 && row.back().a == v) row.back().x1 = x1;
+                            else row.push_back(Span{x0, x1, v});
+                        }
+                    }
+                    if (ra[i].x1 < rb[j].x1) i++;
+                    else j++;
+                }
+                if (!row.empty()) paint_row(y, row, color, alpha);
+            }
+            return;
+        }
         SpanMask x = intersect(m, *clip);
-        for (int r = 0; r < x.h; r++) paint_row(x.y0 + r, x.at_row(x.y0 + r), color, alpha);
+        const int a = std::max(0, vy0 - x.y0), b = std::min(x.h, vy0 + vy - x.y0);
+        for (int r = a; r < b; r++) paint_row(x.y0 + r, x.at_row(x.y0 + r), color, alpha);
         return;
     }
-    for (int r = 0; r < m.h; r++) paint_row(m.y0 + r, m.at_row(m.y0 + r), color, alpha);
+    const int a = std::max(0, vy0 - m.y0), b = std::min(m.h, vy0 + vy - m.y0);
+    if (has_viewport()) {
+        const i32 xlo = vx0, xhi = vx0 + vx;
+        for (int r = a; r < b; r++) {
+            auto row = m.at_row(m.y0 + r);
+            auto s0 = std::lower_bound(row.begin(), row.end(), xlo,
+                                       [](const Span &s, i32 x) { return s.x1 <= x; });
+            auto s1 = std::lower_bound(s0, row.end(), xhi,
+                                       [](const Span &s, i32 x) { return s.x0 < x; });
+            if (s0 == s1) continue;
+            paint_row(m.y0 + r, std::span<const Span>(s0, s1), color, alpha);
+        }
+        return;
+    }
+    for (int r = a; r < b; r++) paint_row(m.y0 + r, m.at_row(m.y0 + r), color, alpha);
 }
 
 void Canvas::paint_image(int x0, int y0, int iw, int ih, const float *src, const u8 *valid, const SpanMask *clip) {
@@ -899,23 +983,24 @@ void Canvas::paint_image_rows(int x0, int y0, int iw, int ih, const float *src, 
     (void)ih;
     for (int r = ra; r < rb; r++) {
         int y = y0 + r;
-        if (y < 0 || y >= h) continue;
-        Deferred &d = def_[size_t(y)];
+        if (y < vy0 || y >= vy0 + vy) continue;
+        const size_t ly = size_t(y - vy0);
+        Deferred &d = def_[ly];
         if (d.x1 > d.x0) {
             materialize(y, d.x0, d.x1);
             d.x1 = d.x0;
         }
         auto put = [&](i32 xa, i32 xb, float cov) {
-            xa = std::max(xa, std::max(x0, 0));
-            xb = std::min(xb, std::min(x0 + iw, w));
+            xa = std::max(xa, std::max(x0, vx0));
+            xb = std::min(xb, std::min(x0 + iw, vx0 + vx));
             for (i32 x = xa; x < xb; x++) {
                 size_t si = size_t(r) * size_t(iw) + size_t(x - x0);
                 if (!valid[si]) continue;
-                float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(x)) * 3;
+                float *p = rgb.data() + (ly * size_t(vx) + size_t(x - vx0)) * 3;
                 const float *c = src + si * 3;
                 float bl[3];
                 if (blend) {
-                    const float ab = alpha.empty() ? 1.f : alpha[size_t(y) * size_t(w) + size_t(x)];
+                    const float ab = alpha.empty() ? 1.f : alpha[ly * size_t(vx) + size_t(x - vx0)];
                     if (ab >= 1.f) blend_px(blend, p, c, bl);
                     else if (ab > 0.f) {
                         const float cb[3] = {p[0] / ab, p[1] / ab, p[2] / ab};
@@ -929,7 +1014,7 @@ void Canvas::paint_image_rows(int x0, int y0, int iw, int ih, const float *src, 
                 p[0] += (c[0] - p[0]) * cov;
                 p[1] += (c[1] - p[1]) * cov;
                 p[2] += (c[2] - p[2]) * cov;
-                if (!alpha.empty()) alpha[size_t(y) * size_t(w) + size_t(x)] += (1.f - alpha[size_t(y) * size_t(w) + size_t(x)]) * cov;
+                if (!alpha.empty()) alpha[ly * size_t(vx) + size_t(x - vx0)] += (1.f - alpha[ly * size_t(vx) + size_t(x - vx0)]) * cov;
             }
         };
         if (!clip) put(x0, x0 + iw, img_alpha);
@@ -1038,10 +1123,12 @@ void Canvas::drain() {
                         ctouch[r]++;
                         float *scr = sc.data() + r * size_t(w), *sar = sa.data() + r * size_t(w), *prr = pr.data() + r * size_t(w);
                         for (const Span &sp : row) {
-                            cx0[r] = std::min(cx0[r], sp.x0);
-                            cx1[r] = std::max(cx1[r], sp.x1);
+                            const i32 xa = std::max(sp.x0, vx0), xb = std::min(sp.x1, vx0 + vx);
+                            if (xb <= xa) continue;
+                            cx0[r] = std::min(cx0[r], xa);
+                            cx1[r] = std::max(cx1[r], xb);
                             const float c = sp.a, ca = c * ga;
-                            for (i32 x = sp.x0; x < sp.x1; x++) {
+                            for (i32 x = xa; x < xb; x++) {
                                 scr[x] += c;
                                 sar[x] += ca;
                                 prr[x] *= 1.f - ca;
@@ -1072,20 +1159,21 @@ void Canvas::drain() {
         }
     };
     if (ntp <= 1) {
-        band(0, h);
+        band(vy0, vy0 + vy);
         return;
     }
     const int nb = int(ntp) * 4;
     std::atomic<int> nextb{0};
     Pool::get().parallel_for(int(ntp), [&](int) {
-        for (int k; (k = nextb.fetch_add(1)) < nb;) band(int(i64(h) * k / nb), int(i64(h) * (k + 1) / nb));
+        for (int k; (k = nextb.fetch_add(1)) < nb;)
+            band(vy0 + int(i64(vy) * k / nb), vy0 + int(i64(vy) * (k + 1) / nb));
     });
 }
 
 void Canvas::flush() {
     if (!q_.empty()) drain();
-    for (int y = 0; y < h; y++) {
-        Deferred &d = def_[size_t(y)];
+    for (int y = vy0; y < vy0 + vy; y++) {
+        Deferred &d = def_[size_t(y - vy0)];
         if (d.x1 > d.x0) materialize(y, d.x0, d.x1);
         d.x1 = d.x0;
     }
@@ -1101,11 +1189,11 @@ void Canvas::to_rgb8(std::vector<u8, NoInit<u8>> &out) {
     auto conv = [&](const float *src, u8 *dst, size_t n) {
         for (size_t i = 0; i < n; i++) dst[i] = cv8(src[i]);
     };
-    auto row = [&](int y) {
-        Deferred &d = def_[size_t(y)];
-        const float *src = rgb.data() + size_t(y) * size_t(w) * 3;
-        u8 *dst = out.data() + size_t(y) * size_t(w) * 3;
-        i32 a = d.x1 > d.x0 ? d.x0 : w, b = d.x1 > d.x0 ? d.x1 : w;
+    auto row = [&](int ly) {
+        Deferred &d = def_[size_t(ly)];
+        const float *src = rgb.data() + size_t(ly) * size_t(vx) * 3;
+        u8 *dst = out.data() + size_t(ly) * size_t(vx) * 3;
+        i32 a = d.x1 > d.x0 ? d.x0 - vx0 : vx, b = d.x1 > d.x0 ? d.x1 - vx0 : vx;
         conv(src, dst, size_t(a) * 3);
         if (b > a) {
             u8 c0 = cv8(d.c[0]), c1 = cv8(d.c[1]), c2 = cv8(d.c[2]);
@@ -1116,16 +1204,16 @@ void Canvas::to_rgb8(std::vector<u8, NoInit<u8>> &out) {
                 dst[size_t(x) * 3 + 2] = c2;
             }
         }
-        conv(src + size_t(b) * 3, dst + size_t(b) * 3, size_t(w - b) * 3);
+        conv(src + size_t(b) * 3, dst + size_t(b) * 3, size_t(vx - b) * 3);
     };
-    size_t px = size_t(w) * size_t(h);
-    int nt = int(std::max(1u, std::min({16u, cpu_count(), unsigned(px / 65536 + 1), unsigned(std::max(1, h))})));
+    size_t px = size_t(vx) * size_t(vy);
+    int nt = int(std::max(1u, std::min({16u, cpu_count(), unsigned(px / 65536 + 1), unsigned(std::max(1, vy))})));
     if (nt == 1) {
-        for (int y = 0; y < h; y++) row(y);
+        for (int ly = 0; ly < vy; ly++) row(ly);
         return;
     }
     Pool::get().parallel_for(nt, [&](int t) {
-        for (int y = int(i64(h) * t / nt); y < int(i64(h) * (t + 1) / nt); y++) row(y);
+        for (int ly = int(i64(vy) * t / nt); ly < int(i64(vy) * (t + 1) / nt); ly++) row(ly);
     });
 }
 
