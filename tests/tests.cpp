@@ -396,6 +396,27 @@ static std::string pattern_pdf() {
     return assemble_pdf(objs);
 }
 
+// Two pages drawing a shared 2×2 RGB image XObject.
+static std::string image_pdf() {
+    std::string img;
+    for (int v : {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0}) img.push_back(char(v));
+    const std::string c1 = "q 100 0 0 100 20 20 cm /Im1 Do Q 0 1 0 rg 0 0 20 20 re f\n";
+    const std::string c2 = "q 120 0 0 80 30 40 cm /Im1 Do Q 0 0 1 rg 150 150 30 30 re f\n";
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    objs.push_back("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R "
+                   "/Resources << /XObject << /Im1 7 0 R >> >> >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R "
+                   "/Resources << /XObject << /Im1 7 0 R >> >> >>");
+    objs.push_back(stream_obj("", c1));
+    objs.push_back(stream_obj("", c2));
+    objs.push_back(stream_obj("/Type /XObject /Subtype /Image /Width 2 /Height 2 "
+                              "/ColorSpace /DeviceRGB /BitsPerComponent 8",
+                              img));
+    return assemble_pdf(objs);
+}
+
 // Shared helper for the form/pattern/image retention tests: flags OFF reference at 64 and 96, then flags ON
 // interprets once per page and replays each page byte-identically at the same scale and across scales.
 static void retained_op_roundtrip(const std::string &pdf, const char *tag) {
@@ -467,6 +488,7 @@ static void retained_op_roundtrip(const std::string &pdf, const char *tag) {
 
 static void retained_form() { retained_op_roundtrip(form_pdf(), "form"); }
 static void retained_pattern() { retained_op_roundtrip(pattern_pdf(), "pattern"); }
+static void retained_image() { retained_op_roundtrip(image_pdf(), "image"); }
 
 // Larger multi-page vector PDF for the cross-page plan LRU test: each page has `fills` small rects with
 // distinct colours so the recorded plan has many distinct states.
@@ -671,6 +693,7 @@ int main() {
     retained_plan();
     retained_form();
     retained_pattern();
+    retained_image();
     tile_render();
     plan_lru();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
