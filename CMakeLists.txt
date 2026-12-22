@@ -100,4 +100,7 @@ if(PARROCHA_BUILD_TOOLS)
   # Dev-only cross-scale driver for the retained-plan / decoded-content cache (not used by the arena adapter).
   add_executable(scale_driver tools/scale_driver.cpp)
   target_link_libraries(scale_driver PRIVATE parrocha_core)
+  # Dev-only tile-addressable render API driver (abismo 16-tile reassembly, pergamino 4-tile, warm pan).
+  add_executable(tile_driver tools/tile_driver.cpp)
+  target_link_libraries(tile_driver PRIVATE parrocha_core)
 endif()

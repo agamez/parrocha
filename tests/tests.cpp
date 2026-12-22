@@ -324,6 +324,199 @@ static void retained_plan() {
     unlink(path);
 }
 
+// Larger multi-page vector PDF for the cross-page plan LRU test: each page has `fills` small rects with
+// distinct colours so the recorded plan has many distinct states.
+static std::string multi_pdf(int npages, int fills) {
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    std::string kids = "[";
+    for (int p = 0; p < npages; p++) kids += std::to_string(3 + p * 2) + " 0 R ";
+    kids += "]";
+    objs.push_back("<< /Type /Pages /Kids " + kids + " /Count " + std::to_string(npages) + " >>");
+    for (int p = 0; p < npages; p++) {
+        int cont_obj = 4 + p * 2;
+        objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents " + std::to_string(cont_obj) +
+                       " 0 R /Resources << >> >>");
+        std::string c;
+        for (int i = 0; i < fills; i++) {
+            double r = double((i * 37) % 101) / 100.0, g = double((i * 53) % 103) / 102.0, b = double((i * 71) % 107) / 106.0;
+            int x = 2 + (i * 13) % 190, y = 2 + (i * 29) % 190;
+            char buf[160];
+            snprintf(buf, sizeof buf, "%.6f %.6f %.6f rg %d %d 4 4 re f\n", r, g, b, x, y);
+            c += buf;
+        }
+        objs.push_back("<< /Length " + std::to_string(c.size()) + " >>\nstream\n" + c + "endstream");
+    }
+    std::string out = "%PDF-1.4\n";
+    std::vector<size_t> offs;
+    for (size_t i = 0; i < objs.size(); i++) {
+        offs.push_back(out.size());
+        out += std::to_string(i + 1) + " 0 obj\n" + objs[i] + "\nendobj\n";
+    }
+    size_t xref = out.size();
+    out += "xref\n0 " + std::to_string(objs.size() + 1) + "\n";
+    out += "0000000000 65535 f \n";
+    for (size_t o : offs) {
+        char b[32];
+        snprintf(b, sizeof b, "%010zu 00000 n \n", o);
+        out += b;
+    }
+    out += "trailer\n<< /Size " + std::to_string(objs.size() + 1) + " /Root 1 0 R >>\nstartxref\n" +
+           std::to_string(xref) + "\n%%EOF\n";
+    return out;
+}
+
+static void tile_render() {
+    const std::string pdf = tiny_pdf();
+    char path[] = "/tmp/parrocha_tile_test_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(write(fd, pdf.data(), pdf.size()) == ssize_t(pdf.size()));
+    close(fd);
+    auto crop_eq = [](const Pixmap &full, const Pixmap &tile, int x0, int y0) {
+        if (tile.w<=0 || tile.h<=0) return false;
+        for (int y = 0; y < tile.h; y++)
+            for (int x = 0; x < tile.w; x++)
+                for (int k = 0; k < 3; k++)
+                    if (tile.rgb[(size_t(y) * tile.w + x) * 3 + k] != full.rgb[(size_t(y0 + y) * full.w + (x0 + x)) * 3 + k])
+                        return false;
+        return true;
+    };
+    // Flags OFF reference.
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_INFLATECACHE");
+    auto doe = Document::open(path);
+    CHECK(doe && doe->get() != nullptr);
+    if (!doe) { unlink(path); return; }
+    auto pe = (*doe)->page(0);
+    CHECK(pe.has_value());
+    if (!pe) { unlink(path); return; }
+    auto off = render_page(**doe, *pe, 64);
+    CHECK(off.has_value());
+    if (!off) { unlink(path); return; }
+
+    setenv("PARROCHA_RETAIN", "1", 1);
+    setenv("PARROCHA_INFLATECACHE", "1", 1);
+    setenv("PARROCHA_TILES", "1", 1);
+    auto doc = Document::open(path);
+    CHECK(doc.has_value());
+    if (!doc) { unlink(path); return; }
+    auto page = (*doc)->page(0);
+    CHECK(page.has_value());
+    if (!page) { unlink(path); return; }
+    auto full = render_page(**doc, *page, 64);
+    CHECK(full.has_value());
+    if (!full) { unlink(path); return; }
+    CHECK(full->rgb == off->rgb);
+    auto tile = render_tile(**doc, *page, 64, 17, 23, 57, 51);
+    CHECK(tile.has_value());
+    if (!tile) { unlink(path); return; }
+    CHECK(tile->w == 40 && tile->h == 28);
+    CHECK(crop_eq(*full, *tile, 17, 23));
+    // TILES off: render_tile falls back to full-page crop and matches too.
+    unsetenv("PARROCHA_TILES");
+    auto tile_off = render_tile(**doc, *page, 64, 17, 23, 57, 51);
+    CHECK(tile_off.has_value());
+    if (tile_off) CHECK(crop_eq(*full, *tile_off, 17, 23));
+    setenv("PARROCHA_TILES", "1", 1);
+
+    // Fresh document: tile-first records the plan once, and a subsequent full render agrees.
+    auto doc2 = Document::open(path);
+    CHECK(doc2.has_value());
+    if (doc2) {
+        auto page2 = (*doc2)->page(0);
+        CHECK(page2.has_value());
+        if (page2) {
+            auto t2 = render_tile(**doc2, *page2, 64, 17, 23, 57, 51);
+            CHECK(t2.has_value());
+            if (t2) {
+                auto f2 = render_page(**doc2, *page2, 64);
+                CHECK(f2.has_value());
+                if (f2) {
+                    CHECK(crop_eq(*f2, *t2, 17, 23));
+                    CHECK(f2->rgb == off->rgb);
+                }
+            }
+        }
+    }
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_PLAN_MB");
+    unlink(path);
+}
+
+static void plan_lru() {
+    const int npages = 4, fills = 1200;  // ~284 KB plan/page: 3 fit in 1 MiB, 4th forces eviction
+    const std::string pdf = multi_pdf(npages, fills);
+    char path[] = "/tmp/parrocha_lru_test_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(write(fd, pdf.data(), pdf.size()) == ssize_t(pdf.size()));
+    close(fd);
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_INFLATECACHE");
+    unsetenv("PARROCHA_PLAN_MB");
+    auto doe = Document::open(path);
+    CHECK(doe && doe->get() != nullptr);
+    if (!doe) { unlink(path); return; }
+    std::vector<Pixmap> refs(npages);
+    for (int i = 0; i < npages; i++) {
+        auto pi = (*doe)->page(i);
+        CHECK(pi.has_value());
+        if (!pi) { unlink(path); return; }
+        auto px = render_page(**doe, *pi, 64);
+        CHECK(px.has_value());
+        if (!px) { unlink(path); return; }
+        refs[size_t(i)] = std::move(*px);
+    }
+    setenv("PARROCHA_RETAIN", "1", 1);
+    setenv("PARROCHA_INFLATECACHE", "1", 1);
+    setenv("PARROCHA_PLAN_MB", "1", 1);
+    auto doc = Document::open(path);
+    CHECK(doc.has_value());
+    if (!doc) { unlink(path); return; }
+    const size_t budget = size_t(1) << 20;
+    auto render_p = [&](int pg, const Pixmap &ref) -> bool {
+        auto pi = (*doc)->page(pg);
+        CHECK(pi.has_value());
+        if (!pi) return false;
+        auto px = render_page(**doc, *pi, 64);
+        CHECK(px.has_value());
+        if (!px) return false;
+        CHECK(px->rgb == ref.rgb);
+        CHECK((*doc)->plan_cache_bytes() <= budget);
+        return true;
+    };
+    // Pages 0..2 fit (3 * ~284 KB < 1 MiB): no eviction yet.
+    for (int i = 0; i < 3; i++)
+        if (!render_p(i, refs[size_t(i)])) { unlink(path); return; }
+    CHECK((*doc)->plan_eviction_count() == 0);
+    CHECK((*doc)->plan_page_count() == 3);
+    // Replaying page 0 touches it (MRU) and reuses its retained plan.
+    const u64 r0 = plan_replay_count(), i0 = plan_interpret_count();
+    if (!render_p(0, refs[0])) { unlink(path); return; }
+    CHECK(plan_replay_count() == r0 + 1 && plan_interpret_count() == i0);
+    // Page 3 forces eviction of the LRU page (page 1), keeping touched page 0.
+    if (!render_p(3, refs[3])) { unlink(path); return; }
+    CHECK((*doc)->plan_eviction_count() == 1);
+    CHECK((*doc)->plan_page_count() == 3);
+    const u64 r1 = plan_replay_count(), i1 = plan_interpret_count();
+    if (!render_p(0, refs[0])) { unlink(path); return; }
+    CHECK(plan_replay_count() == r1 + 1 && plan_interpret_count() == i1);  // page 0 survived (touched)
+    // Evicted page 1 is re-recorded on demand and remains byte-identical.
+    const u64 r2 = plan_replay_count(), i2 = plan_interpret_count();
+    if (!render_p(1, refs[1])) { unlink(path); return; }
+    CHECK(plan_interpret_count() == i2 + 1);
+    CHECK((*doc)->plan_eviction_count() == 2);
+    (void)r2;
+    unsetenv("PARROCHA_PLAN_MB");
+    unsetenv("PARROCHA_TILES");
+    unlink(path);
+}
+
 int main() {
     type4_mod_chain();
     token_pipe();
@@ -332,6 +525,8 @@ int main() {
     lexer();
     inflate_tests();
     retained_plan();
+    tile_render();
+    plan_lru();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;
 }

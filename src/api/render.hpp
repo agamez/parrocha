@@ -13,6 +13,11 @@ struct Pixmap {
 void fit(double wpt, double hpt, int side, int *w, int *h);
 
 Result<Pixmap> render_page(Document &doc, const PageInfo &page, int side);
+// Renders the pixel-aligned sub-rectangle [x0,x1) x [y0,y1) of the full-page raster at `side` (coordinates in
+// full-page device pixels; clipped to the page). With PARROCHA_TILES=1 the tile path allocates only a tile-sized
+// canvas and replays only the plan ops that can reach the tile; without the flag it renders the full page and
+// crops (untouched default path). The result equals the crop of render_page at the same `side`.
+Result<Pixmap> render_tile(Document &doc, const PageInfo &page, int side, int x0, int y0, int x1, int y1);
 Result<bool> write_ppm(const Pixmap &p, const char *path);
 
 }  // namespace parrocha

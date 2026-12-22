@@ -1,5 +1,6 @@
 #include "render.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -56,6 +57,43 @@ Result<Pixmap> render_page(Document &doc, const PageInfo &page, int side) {
     }
     cv.to_rgb8(p.rgb);
     if (tr) fprintf(stderr, "render_page: canvas %.4fs, draw %.4fs, to_rgb8 %.4fs\n", t1 - t0, t2 - t1, now() - t2);
+    return p;
+}
+
+Result<Pixmap> render_tile(Document &doc, const PageInfo &page, int side, int x0, int y0, int x1, int y1) {
+    if (side < 1 || side > 65536) return fail(Err::Range, "bad output size");
+    int W = 0, H = 0;
+    fit(page.width_pt(), page.height_pt(), side, &W, &H);
+    const int cx0 = std::clamp(x0, 0, W), cy0 = std::clamp(y0, 0, H);
+    const int cx1 = std::clamp(x1, 0, W), cy1 = std::clamp(y1, 0, H);
+    if (cx1 <= cx0 || cy1 <= cy0) return fail(Err::Range, "empty tile");
+    Pixmap p;
+    p.w = cx1 - cx0;
+    p.h = cy1 - cy0;
+    if (getenv("PARROCHA_TILES") == nullptr) {
+        auto full = render_page(doc, page, side);
+        if (!full) return std::unexpected(full.error());
+        p.rgb.resize(size_t(p.w) * size_t(p.h) * 3);
+        for (int y = 0; y < p.h; y++) {
+            const u8 *src = full->rgb.data() + (size_t(cy0 + y) * size_t(W) + size_t(cx0)) * 3;
+            std::copy_n(src, size_t(p.w) * 3, p.rgb.data() + size_t(y) * size_t(p.w) * 3);
+        }
+        return p;
+    }
+    const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+    double t0 = now();
+    Canvas cv(W, H, false, cx0, cy0, p.w, p.h);
+    double t1 = now();
+    auto st = draw_page_tile(doc, page, page_matrix(page, W, H), cv);
+    double t2 = now();
+    if (!st) {
+        if (tr) fprintf(stderr, "draw_tile error: %s\n", st.error().what);
+        return std::unexpected(st.error());
+    }
+    cv.to_rgb8(p.rgb);
+    if (tr)
+        fprintf(stderr, "render_tile: tile %dx%d at %d,%d of %dx%d: canvas %.4fs, draw %.4fs, to_rgb8 %.4fs\n", p.w, p.h,
+                cx0, cy0, W, H, t1 - t0, t2 - t1, now() - t2);
     return p;
 }
 
