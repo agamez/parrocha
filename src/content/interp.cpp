@@ -378,6 +378,7 @@ struct GState {
     double tc = 0, tw = 0, th = 1, tl = 0, tfs = 0, rise = 0;
     int tr = 0;
     struct FontEntry *font = nullptr;
+    u32 plan_ctm = 0;  // retained-plan CTM recipe id (0 = page base matrix)
 };
 
 struct FontEntry {
@@ -408,6 +409,7 @@ struct FontEntry {
     // Glyph dust (ink area and centroid) per code, filled on first use.
     double dust_area[256], dust_cx[256], dust_cy[256];
     bool dust_have[256] = {};
+    int dust_left = -1;  // named drawable glyph codes still lacking their dust cache (-1: not counted yet)
     const GlyphPath *glyph_for(unsigned char ch) {
         uintptr_t v = glyph_cache[ch];
         if (v == 0) {
@@ -1158,6 +1160,14 @@ public:
     Interp(Document &d, Canvas &cv, PatternCtx *pc = nullptr, Mat pat_base = {})
         : doc_(d), st_(d.store()), cv_(cv), pc_(pc ? pc : &own_pc_), pat_base_(pat_base),
           retain_(getenv("PARROCHA_RETAIN") != nullptr) {}
+    bool retain_;  // mutable: replay/sub interpreters turn recording off
+    bool replaying_ = false;
+    struct PlanSuppress {
+        bool &f;
+        bool prev;
+        explicit PlanSuppress(bool &x) : f(x), prev(x) { f = true; }
+        ~PlanSuppress() { f = prev; }
+    };
 
     // Runs a pattern cell's content (`ctm` maps pattern space to this canvas).
     Result<bool> run_tile(Bytes content, const Obj &res, const Mat &ctm, double bbox[4],
@@ -1230,6 +1240,7 @@ public:
     // text batches, dust glyphs, hairlines) to one painter thread, which runs them in order; anything else that
     // touches the canvas first waits for the painter to drain (sync_canvas). Paint jobs read no graphics state.
     // Display-list batches: flat arrays, recycled, so a fill costs a few appends (no allocation).
+    struct Plan;
     struct DustRow { int y; u8 ns; Span sp[2]; float col[3]; float a; };
     using GDustRec = DustRec;
     // A string of dust glyphs (show_text's fast path), expanded into GDustRecs by prepare(): everything the
@@ -1238,6 +1249,7 @@ public:
     struct PCmd {
         enum Kind : u8 { Fill, PathFill, Dust, GDust, GStr, Text, Mask, HairFut } kind;
         Mat m;  // PathFill: user space to device
+        const Plan *replay_plan_src = nullptr;  // PathFill: raw path lives in plan pverbs/ppts
         u8 rule = 0;
         float col[3] = {0, 0, 0};
         float alpha = 1;
@@ -1355,7 +1367,7 @@ public:
         c->n++;
         if (pb_->full()) push_batch();
     }
-    void defer_gstr(const GStrRec &r, const std::string &str, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+    void defer_gstr(const GStrRec &r, std::string_view str, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
         PCmd *c = pb_->cmds.empty() ? nullptr : &pb_->cmds.back();
         if (!c || c->kind != PCmd::GStr || c->alpha != alpha || c->col[0] != col[0] || c->col[1] != col[1] || c->col[2] != col[2] ||
             pb_->clips[c->clip] != clip) {
@@ -1371,7 +1383,7 @@ public:
         GStrRec g = r;
         g.s = u32(pb_->chars.size());
         g.n = u32(str.size());
-        pb_->chars += str;
+        pb_->chars.append(str.data(), str.size());
         pb_->gstr.push_back(g);
         c->n++;
         if (pb_->full()) push_batch();
@@ -1451,12 +1463,6 @@ public:
     }
     void push_batch() {
         if (pb_->cmds.empty()) return;
-        // Retained-plan recording: keep the recorded batch (raw vectors + CTM, not prepared coverage). The painter
-        // still paints it now; it only clears its work buffers afterwards.
-        if (retain_ && !plan_unsafe_) {
-            pb_->kept = true;
-            plan_batches_.push_back(pb_);
-        }
         if (!no_prep_) {
             auto pr = std::make_shared<std::promise<void>>();
             pb_->ready = pr->get_future().share();
@@ -1469,7 +1475,8 @@ public:
         {
             std::unique_lock<std::mutex> lk(P.mu);
             // Bounded queue: a slow painter holds the interpreter back rather than piling up batches.
-            P.cv.wait(lk, [&] { return P.q.size() - P.head < 8; });
+            const size_t qcap = replaying_ ? 96 : 8;  // replay: deeper lead lets prepare jobs run ahead
+            P.cv.wait(lk, [&] { return P.q.size() - P.head < qcap; });
             P.q.push_back(batch);
             if (!P.spare.empty()) { next = std::move(P.spare.back()); P.spare.pop_back(); }
         }
@@ -1567,8 +1574,14 @@ public:
             const PCmd &c = b.cmds[i];
             PBatch::Prep &r = b.prep[i];
             if (c.kind == PCmd::PathFill) {
-                tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
-                tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                if (c.replay_plan_src) {
+                    tpath.verbs.assign(c.replay_plan_src->pverbs.begin() + c.s0,
+                                       c.replay_plan_src->pverbs.begin() + c.s0 + c.ns);
+                    tpath.pts.assign(c.replay_plan_src->ppts.begin() + c.a, c.replay_plan_src->ppts.begin() + c.a + c.n);
+                } else {
+                    tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
+                    tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                }
                 flatten(tpath, c.m, tol(), tmp);
             } else if (c.kind == PCmd::Fill) {
                 tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
@@ -1648,8 +1661,14 @@ public:
                 paint_polys_at(tmp, Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
                 break;
             case PCmd::PathFill:
-                tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
-                tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                if (c.replay_plan_src) {
+                    tpath.verbs.assign(c.replay_plan_src->pverbs.begin() + c.s0,
+                                       c.replay_plan_src->pverbs.begin() + c.s0 + c.ns);
+                    tpath.pts.assign(c.replay_plan_src->ppts.begin() + c.a, c.replay_plan_src->ppts.begin() + c.a + c.n);
+                } else {
+                    tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
+                    tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                }
                 flatten(tpath, c.m, tol(), tmp);
                 paint_polys_at(tmp, Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
                 break;
@@ -2079,17 +2098,51 @@ public:
         return ok;
     }
 
-    // Retained page plan (PARROCHA_RETAIN=1): the recorded batch chain plus what replay needs that outlives the
-    // interpreter (fonts referenced by deferred strings, clip/mask shared_ptrs, canvas geometry).
+    // Retained page plan (PARROCHA_RETAIN=1): a scale-independent vector display list. Drawing operations are
+    // recorded with their user-space geometry and a CTM composition recipe, so replay at any canvas size
+    // re-evaluates all device-space work (flattening, LOD, coverage) with the same arithmetic as a fresh render.
+    struct PlanCtm { u32 parent = 0; Mat m; };  // ctm[id] = m.then(ctm[parent]); id 0 = page base matrix
+    struct PlanClip {
+        i32 parent = -1;  // parent clip id, -1 = none
+        u32 ctm = 0;
+        u8 rule = 0;
+        u32 v0 = 0, nv = 0, p0 = 0, np = 0;  // raw path in plan pverbs/ppts
+    };
+    struct PlanState {
+        u32 ctm = 0;
+        i32 clip = -1;
+        float fill[3] = {0, 0, 0}, stroke[3] = {0, 0, 0};
+        float fa = 1, sa = 1;
+        double width = 1, miter = 10, phase = 0;
+        int cap = 0, join = 0;
+        u32 dash0 = 0, dashn = 0;
+        FontEntry *font = nullptr;
+        double tc = 0, tw = 0, th = 1, tl = 0, tfs = 0, rise = 0;
+        int tr = 0, bm = 0;
+    };
+    enum PlanKind : u8 { PL_Fill, PL_Stroke, PL_Text, PL_Flush };
+    struct PlanOp {
+        u8 kind = 0, rule = 0;
+        u32 state = 0;
+        // Fill/Stroke: a=p0, b=np, c=v0, d=nv.  Text: a=chars0, b=n, c=tm index.
+        u32 a = 0, b = 0, c = 0, d = 0;
+    };
     struct Plan {
-        int w = 0, h = 0;
-        Mat base;
-        std::vector<std::shared_ptr<PBatch>> batches;
+        int rec_w = 0, rec_h = 0;
+        Mat rec_base;
+        std::vector<PlanOp> ops;
+        std::vector<PlanState> states;
+        std::vector<PlanCtm> ctms;
+        std::vector<PlanClip> clips;
+        std::vector<Mat> tms;
+        std::vector<Pt> ppts;
+        std::vector<Verb> pverbs;
+        std::string chars;
+        std::vector<double> dashes;
         std::vector<std::shared_ptr<FontEntry>> fonts;
         RenderStats stats;
-        u64 ncmds = 0, npts = 0;
+        u64 nfill = 0, nstroke = 0, ntext = 0, nclip = 0, nflush = 0;
         size_t bytes = 0;
-        u64 nfill = 0, npathfill = 0, ngstr = 0, nglyphs = 0, ngdust = 0, ndust = 0, ntext = 0, nmask = 0, nhair = 0;
     };
 
     const char *plan_block_reason() const {
@@ -2099,48 +2152,253 @@ public:
         return "plan byte budget";
     }
 
-    std::shared_ptr<Plan> snapshot_plan(const Mat &base, int w, int h) const {
+    // ---- scale-independent plan recording ----
+    bool recording_plan() const {
+        return retain_ && painter_ && !nested_ && !rec_ && !replaying_ && !plan_unsafe_ && !plan_suppress_;
+    }
+    void plan_discard() {
+        if (!retain_) return;
+        std::vector<PlanOp>().swap(plan_ops_);
+        std::vector<PlanState>().swap(plan_states_);
+        std::vector<PlanCtm>().swap(plan_ctms_);
+        std::vector<PlanClip>().swap(plan_clips_);
+        std::vector<Mat>().swap(plan_tms_);
+        std::vector<Pt>().swap(plan_ppts_);
+        std::vector<Verb>().swap(plan_pverbs_);
+        std::string().swap(plan_chars_);
+        std::vector<double>().swap(plan_dashes_);
+        plan_ctm_buckets_.clear();
+        plan_state_hashes_.clear();
+        plan_state_table_.clear();
+        plan_last_state_ = UINT32_MAX;
+        plan_clip_map_.clear();
+    }
+    static u64 plan_mix(u64 h, const void *p, size_t n) {
+        const u8 *b = static_cast<const u8 *>(p);
+        for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001B3ull;
+        return h;
+    }
+    static u64 plan_mixd(u64 h, double d) { return plan_mix(h, &d, sizeof d); }
+    static u64 plan_mixf(u64 h, float f) { return plan_mix(h, &f, sizeof f); }
+    u32 plan_ctm_add(u32 parent, const Mat &m) {
+        u64 h = 0x9E3779B97F4A7C15ull;
+        h = plan_mix(h, &parent, sizeof parent);
+        for (double d : {m.a, m.b, m.c, m.d, m.e, m.f}) h = plan_mixd(h, d);
+        auto &b = plan_ctm_buckets_[h];
+        for (u32 id : b) {
+            const PlanCtm &n = plan_ctms_[size_t(id - 1)];
+            if (n.parent == parent && n.m.a == m.a && n.m.b == m.b && n.m.c == m.c && n.m.d == m.d &&
+                n.m.e == m.e && n.m.f == m.f)
+                return id;
+        }
+        plan_ctms_.push_back(PlanCtm{parent, m});
+        u32 id = u32(plan_ctms_.size());
+        b.push_back(id);
+        return id;
+    }
+    bool plan_state_matches(const PlanState &s, const GState &G, i32 clip) const {
+        if (s.ctm != G.plan_ctm || s.clip != clip || s.font != G.font || s.cap != G.ss.cap || s.join != G.ss.join ||
+            s.tr != G.tr || s.bm != G.bm || s.width != G.ss.width || s.miter != G.ss.miter ||
+            s.phase != G.ss.phase || s.tc != G.tc || s.tw != G.tw || s.th != G.th || s.tl != G.tl ||
+            s.tfs != G.tfs || s.rise != G.rise || s.fa != G.fa || s.sa != G.sa ||
+            std::memcmp(s.fill, G.fill, sizeof s.fill) != 0 || std::memcmp(s.stroke, G.stroke, sizeof s.stroke) != 0 ||
+            s.dashn != G.ss.dash.size())
+            return false;
+        for (size_t k = 0; k < s.dashn; k++)
+            if (plan_dashes_[s.dash0 + k] != G.ss.dash[k]) return false;
+        return true;
+    }
+    u64 plan_state_hash(const GState &G, i32 clip) const {
+        u64 h = 0xC2B2AE3D27D4EB4Full;
+        h = plan_mix(h, &G.plan_ctm, sizeof G.plan_ctm);
+        h = plan_mix(h, &clip, sizeof clip);
+        h = plan_mixf(h, G.fill[0]); h = plan_mixf(h, G.fill[1]); h = plan_mixf(h, G.fill[2]);
+        h = plan_mixf(h, G.stroke[0]); h = plan_mixf(h, G.stroke[1]); h = plan_mixf(h, G.stroke[2]);
+        h = plan_mixf(h, G.fa); h = plan_mixf(h, G.sa);
+        for (double d : {G.ss.width, G.ss.miter, G.ss.phase, G.tc, G.tw, G.th, G.tl, G.tfs, G.rise}) h = plan_mixd(h, d);
+        for (int v : {G.ss.cap, G.ss.join, G.tr, G.bm}) h = plan_mix(h, &v, sizeof v);
+        FontEntry *font = G.font;
+        h = plan_mix(h, &font, sizeof font);
+        for (double d : G.ss.dash) h = plan_mixd(h, d);
+        return h;
+    }
+    u32 plan_capture_state() {
+        const GState &G = g();
+        i32 clip = -1;
+        if (G.clip) {
+            auto it = plan_clip_map_.find(G.clip.get());
+            if (it == plan_clip_map_.end()) {
+                plan_unsafe_ = true; plan_discard();
+                plan_discard();
+                return UINT32_MAX;
+            }
+            clip = it->second;
+        }
+        if (plan_last_state_ != UINT32_MAX && plan_state_matches(plan_states_[plan_last_state_], G, clip))
+            return plan_last_state_;
+        const u64 h = plan_state_hash(G, clip);
+        size_t cap = plan_state_table_.size();
+        if (cap == 0 || (plan_states_.size() + 1) * 2 > cap) {
+            const size_t nc = cap ? cap * 2 : 4096;
+            plan_state_table_.assign(nc, 0);
+            for (u32 id = 0; id < plan_states_.size(); id++) {
+                size_t idx = size_t(plan_state_hashes_[id]) & (nc - 1);
+                while (plan_state_table_[idx]) idx = (idx + 1) & (nc - 1);
+                plan_state_table_[idx] = id + 1;
+            }
+            cap = nc;
+        }
+        size_t idx = size_t(h) & (cap - 1);
+        while (u32 v = plan_state_table_[idx]) {
+            const u32 id = v - 1;
+            if (plan_state_hashes_[id] == h && plan_state_matches(plan_states_[id], G, clip)) {
+                plan_last_state_ = id;
+                return id;
+            }
+            idx = (idx + 1) & (cap - 1);
+        }
+        PlanState s;
+        s.ctm = G.plan_ctm;
+        s.clip = clip;
+        std::copy(G.fill, G.fill + 3, s.fill);
+        std::copy(G.stroke, G.stroke + 3, s.stroke);
+        s.fa = G.fa; s.sa = G.sa;
+        s.width = G.ss.width; s.miter = G.ss.miter; s.phase = G.ss.phase;
+        s.cap = G.ss.cap; s.join = G.ss.join;
+        s.dash0 = u32(plan_dashes_.size()); s.dashn = u32(G.ss.dash.size());
+        plan_dashes_.insert(plan_dashes_.end(), G.ss.dash.begin(), G.ss.dash.end());
+        s.font = G.font;
+        s.tc = G.tc; s.tw = G.tw; s.th = G.th; s.tl = G.tl; s.tfs = G.tfs; s.rise = G.rise;
+        s.tr = G.tr; s.bm = G.bm;
+        plan_states_.push_back(s);
+        const u32 id = u32(plan_states_.size() - 1);
+        plan_state_hashes_.push_back(h);
+        plan_state_table_[idx] = id + 1;
+        plan_last_state_ = id;
+        return id;
+    }
+    void plan_record_fill(u8 rule) {
+        u32 st = plan_capture_state();
+        if (st == UINT32_MAX || !recording_plan()) return;
+        PlanOp o;
+        o.kind = PL_Fill;
+        o.rule = rule;
+        o.state = st;
+        o.c = u32(plan_pverbs_.size());
+        o.d = u32(path_.verbs.size());
+        plan_pverbs_.insert(plan_pverbs_.end(), path_.verbs.begin(), path_.verbs.end());
+        o.a = u32(plan_ppts_.size());
+        o.b = u32(path_.pts.size());
+        plan_ppts_.insert(plan_ppts_.end(), path_.pts.begin(), path_.pts.end());
+        plan_ops_.push_back(o);
+    }
+    void plan_record_stroke() {
+        u32 st = plan_capture_state();
+        if (st == UINT32_MAX || !recording_plan()) return;
+        PlanOp o;
+        o.kind = PL_Stroke;
+        o.state = st;
+        o.c = u32(plan_pverbs_.size());
+        o.d = u32(path_.verbs.size());
+        plan_pverbs_.insert(plan_pverbs_.end(), path_.verbs.begin(), path_.verbs.end());
+        o.a = u32(plan_ppts_.size());
+        o.b = u32(path_.pts.size());
+        plan_ppts_.insert(plan_ppts_.end(), path_.pts.begin(), path_.pts.end());
+        plan_ops_.push_back(o);
+    }
+    void plan_record_text(std::string_view str) {
+        if (str.empty()) return;
+        u32 st = plan_capture_state();
+        if (st == UINT32_MAX || !recording_plan()) return;
+        PlanOp o;
+        o.kind = PL_Text;
+        o.state = st;
+        o.a = u32(plan_chars_.size());
+        o.b = u32(str.size());
+        plan_chars_.append(str.data(), str.size());
+        o.c = u32(plan_tms_.size());
+        plan_tms_.push_back(tm_);
+        plan_ops_.push_back(o);
+    }
+    void plan_record_flush() {
+        if (!recording_plan()) return;
+        PlanOp o;
+        o.kind = PL_Flush;
+        plan_ops_.push_back(o);
+    }
+    void plan_record_clip(const SpanMask *mask, i32 parent, u8 rule) {
+        if (!recording_plan()) return;
+        PlanClip cd;
+        cd.parent = parent;
+        cd.ctm = g().plan_ctm;
+        cd.rule = rule;
+        cd.v0 = u32(plan_pverbs_.size());
+        cd.nv = u32(path_.verbs.size());
+        plan_pverbs_.insert(plan_pverbs_.end(), path_.verbs.begin(), path_.verbs.end());
+        cd.p0 = u32(plan_ppts_.size());
+        cd.np = u32(path_.pts.size());
+        plan_ppts_.insert(plan_ppts_.end(), path_.pts.begin(), path_.pts.end());
+        plan_clips_.push_back(cd);
+        plan_clip_map_[mask] = i32(plan_clips_.size() - 1);
+    }
+    bool plan_mark_unsafe() {
+        plan_unsafe_ = true; plan_discard();
+        plan_discard();
+        return false;
+    }
+
+    // Replay fast path for a recorded PathFill: appends the batch command directly from the plan's raw path
+    // arrays (one copy, no intermediate Path) with the same fields defer_path_fill would store.
+    void replay_path_fill_plan(const Plan &p, const PlanOp &o) {
+        if (tb_.active || db_.active) flush_text();
+        stats.fills++;
+        PCmd c;
+        c.kind = PCmd::PathFill;
+        c.m = g().ctm;
+        c.replay_plan_src = &p;
+        c.rule = o.rule;
+        std::copy(g().fill, g().fill + 3, c.col);
+        c.alpha = g().fa;
+        c.clip = clip_index(g().clip);
+        c.a = o.a;
+        c.n = o.b;
+        c.s0 = o.c;
+        c.ns = o.d;
+        pb_->cmds.push_back(c);
+        if (pb_->full()) push_batch();
+    }
+
+    std::shared_ptr<Plan> snapshot_plan(const Mat &base, int w, int h) {
         if (!retain_ || !used_painter_ || plan_unsafe_) return nullptr;
         auto p = std::make_shared<Plan>();
-        p->w = w;
-        p->h = h;
-        p->base = base;
-        p->batches = plan_batches_;
+        p->rec_w = w;
+        p->rec_h = h;
+        p->rec_base = base;
+        p->ops = std::move(plan_ops_);
+        p->states = std::move(plan_states_);
+        p->ctms = std::move(plan_ctms_);
+        p->clips = std::move(plan_clips_);
+        p->tms = std::move(plan_tms_);
+        p->ppts = std::move(plan_ppts_);
+        p->pverbs = std::move(plan_pverbs_);
+        p->chars = std::move(plan_chars_);
+        p->dashes = std::move(plan_dashes_);
         p->fonts.reserve(fonts_.size());
         for (const auto &kv : fonts_) p->fonts.push_back(kv.second);
         p->stats = stats;
-        size_t bytes = 0;
-        for (const auto &bp : p->batches) {
-            const PBatch &b = *bp;
-            p->ncmds += b.cmds.size();
-            p->npts += b.pts.size();
-            for (const PCmd &c : b.cmds) {
-                switch (c.kind) {
-                case PCmd::Fill: p->nfill++; break;
-                case PCmd::PathFill: p->npathfill++; break;
-                case PCmd::Dust: p->ndust++; break;
-                case PCmd::GDust: p->ngdust += c.n; break;
-                case PCmd::GStr: p->ngstr++; p->nglyphs += c.n; break;
-                case PCmd::Text: p->ntext++; break;
-                case PCmd::Mask: p->nmask++; break;
-                case PCmd::HairFut: p->nhair++; break;
-                }
+        size_t bytes = p->ops.size() * sizeof(PlanOp) + p->states.size() * sizeof(PlanState) +
+                      p->ctms.size() * sizeof(PlanCtm) + p->clips.size() * sizeof(PlanClip) +
+                      p->tms.size() * sizeof(Mat) + p->ppts.size() * sizeof(Pt) + p->pverbs.size() * sizeof(Verb) +
+                      p->chars.size() + p->dashes.size() * sizeof(double);
+        for (const PlanOp &o : p->ops) {
+            switch (o.kind) {
+            case PL_Fill: p->nfill++; break;
+            case PL_Stroke: p->nstroke++; break;
+            case PL_Text: p->ntext++; break;
+            case PL_Flush: p->nflush++; break;
             }
-            bytes += b.cmds.size() * sizeof(PCmd) + b.pts.size() * sizeof(Pt) + b.starts.size() * 4 +
-                     b.clips.size() * sizeof(std::shared_ptr<SpanMask>) + b.verbs.size() * sizeof(Verb) +
-                     b.dust.size() * sizeof(DustRow) + b.gdust.size() * sizeof(GDustRec) +
-                     b.gstr.size() * sizeof(GStrRec) + b.chars.size() + b.masks.size() * sizeof(SpanMask) +
-                     b.hair.size() * (sizeof(std::shared_future<std::optional<SpanMask>>) + sizeof(SpanMask));
-            for (const auto &cl : b.clips)
-                if (cl) bytes += cl->row.size() * 4 + cl->spans.size() * sizeof(Span);
-            for (const auto &m : b.masks)
-                if (m) bytes += m->row.size() * 4 + m->spans.size() * sizeof(Span);
-            for (const auto &f : b.hair)
-                if (f.valid()) {
-                    const auto &mk = f.get();
-                    if (mk) bytes += mk->row.size() * 4 + mk->spans.size() * sizeof(Span);
-                }
         }
+        p->nclip = p->clips.size();
         p->bytes = bytes;
         const size_t budget_mb = getenv("PARROCHA_RETAIN_MB") ? size_t(std::max(0l, atol(getenv("PARROCHA_RETAIN_MB")))) : 2048;
         if (bytes > (budget_mb << 20)) {
@@ -2151,57 +2409,104 @@ public:
         return p;
     }
 
-    // Replays a retained plan against the same canvas geometry. Returns false (caller re-interprets) when the
-    // geometry differs; retained batches are device-space, so a different scale is never reused blindly.
+    // Replays the recorded vector operations against a canvas of any size. Every command carries user-space
+    // geometry and a CTM composition recipe, so flattening, clipping and all scale-dependent LOD decisions are
+    // re-evaluated at the target scale with the same code and arithmetic as a fresh interpretation.
     static bool replay_plan(Document &doc, Canvas &cv, const Mat &base, const std::shared_ptr<void> &pv, RenderStats *out) {
         auto p = std::static_pointer_cast<Plan>(pv);
         if (!p) return false;
-        const bool same = p->w == cv.w && p->h == cv.h && p->base.a == base.a && p->base.b == base.b &&
-                          p->base.c == base.c && p->base.d == base.d && p->base.e == base.e && p->base.f == base.f;
-        if (!same) {
-            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "plan: geometry mismatch -> re-interpret\n");
-            return false;
-        }
-        Interp in(doc, cv);
-        Polys tmp;
-        Path tpath;
-        SpanMask sm;
         const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
-        double tprep = 0, trepl = 0;
-        // Prepare batches ahead of the replay on a wider pool, bounded so derived buffers stay small.
-        const size_t WINDOW = 48;
-        size_t next = 0;
-        const unsigned np = std::max(2u, std::min(8u, cpu_count()));
+        double t0 = tr ? now() : 0;
+        // CTM recipes: id 0 is the target page base matrix; each node re-applies its recorded `cm` in order.
+        std::vector<Mat> ctms(p->ctms.size() + 1);
+        ctms[0] = base;
+        for (size_t i = 0; i < p->ctms.size(); i++) {
+            const PlanCtm &n = p->ctms[i];
+            if (n.parent > i) return false;
+            ctms[i + 1] = n.m.then(ctms[n.parent]);
+        }
+        // Clip masks: rebuilt at the target scale (same flatten + rasterize + intersect sequence as apply_clip).
+        std::vector<std::shared_ptr<SpanMask>> cms(p->clips.size());
         {
-            Jobs pj(np);
-            for (size_t i = 0; i < p->batches.size(); i++) {
-                while (next < p->batches.size() && next < i + WINDOW) {
-                    PBatch &nb = *p->batches[next];
-                    auto pr = std::make_shared<std::promise<void>>();
-                    nb.ready = pr->get_future().share();
-                    PBatch *bp = &nb;
-                    pj.submit([&in, bp, pr] { in.prepare(*bp); pr->set_value(); });
-                    next++;
-                }
-                PBatch &b = *p->batches[i];
-                double t0 = tr ? now() : 0;
-                if (b.ready.valid()) b.ready.wait();
-                double t1 = tr ? now() : 0;
-                in.replay(b, tmp, tpath, sm);
-                double t2 = tr ? now() : 0;
-                tprep += t1 - t0;
-                trepl += t2 - t1;
-                b.clear_work();
+            Path cp;
+            Polys sc;
+            for (size_t i = 0; i < p->clips.size(); i++) {
+                const PlanClip &cd = p->clips[i];
+                cp.verbs.assign(p->pverbs.begin() + cd.v0, p->pverbs.begin() + cd.v0 + cd.nv);
+                cp.pts.assign(p->ppts.begin() + cd.p0, p->ppts.begin() + cd.p0 + cd.np);
+                flatten(cp, ctms[cd.ctm], 0.2, sc);
+                SpanMask m = rasterize(sc, cd.rule ? Rule::EvenOdd : Rule::NonZero, cv.w, cv.h);
+                auto nm = std::make_shared<SpanMask>(cd.parent >= 0 && cms[size_t(cd.parent)] ? intersect(*cms[size_t(cd.parent)], m)
+                                                                                               : std::move(m));
+                cms[i] = std::move(nm);
             }
         }
+        cv.queue_small_fills = true;
+        Interp in(doc, cv);
+        in.retain_ = false;
+        in.replaying_ = true;
+        in.pat_base_ = base;
+        in.gs_.clear();
+        in.gs_.push_back(GState{});
+        in.pending_clip_ = -1;
+        if (!p->ops.empty()) in.start_painter();
+        u32 last_state = UINT32_MAX;
+        auto set_state = [&](u32 sid) {
+            if (sid == last_state) return;
+            last_state = sid;
+            const PlanState &s = p->states[sid];
+            GState &G = in.gs_.back();
+            G.ctm = ctms[s.ctm];
+            G.clip = s.clip >= 0 ? cms[size_t(s.clip)] : nullptr;
+            std::copy(s.fill, s.fill + 3, G.fill);
+            std::copy(s.stroke, s.stroke + 3, G.stroke);
+            G.fa = s.fa; G.sa = s.sa;
+            G.ss.width = s.width; G.ss.cap = s.cap; G.ss.join = s.join; G.ss.miter = s.miter; G.ss.phase = s.phase;
+            if (G.ss.dash.size() != s.dashn) G.ss.dash.resize(s.dashn);
+            for (size_t k = 0; k < s.dashn; k++) G.ss.dash[k] = p->dashes[s.dash0 + k];
+            G.font = s.font;
+            G.tc = s.tc; G.tw = s.tw; G.th = s.th; G.tl = s.tl; G.tfs = s.tfs; G.rise = s.rise;
+            G.tr = s.tr; G.bm = s.bm;
+            in.tm_pend_ = false;
+        };
+        for (const PlanOp &o : p->ops) {
+            switch (o.kind) {
+            case PL_Flush:
+                in.flush_text();
+                break;
+            case PL_Fill:
+            case PL_Stroke: {
+                set_state(o.state);
+                if (o.kind == PL_Fill) {
+                    in.replay_path_fill_plan(*p, o);
+                } else {
+                    in.path_.clear();
+                    in.path_.verbs.assign(p->pverbs.begin() + o.c, p->pverbs.begin() + o.c + o.d);
+                    in.path_.pts.assign(p->ppts.begin() + o.a, p->ppts.begin() + o.a + o.b);
+                    in.path_.has_cur = !in.path_.verbs.empty();
+                    in.stroke();
+                    in.path_.clear();
+                }
+                break;
+            }
+            case PL_Text:
+                set_state(o.state);
+                in.path_.clear();
+                in.tm_ = p->tms[o.c];
+                in.tm_pend_ = false;
+                in.show_text(std::string_view(p->chars.data() + o.a, o.b));
+                break;
+            }
+        }
+        if (!p->ops.empty()) in.stop_painter();
         if (out) *out = p->stats;
-        if (tr)
-            fprintf(stderr, "plan: reuse geometry match, %zu batches %llu cmds %llu pts %zu bytes (fill %llu pathfill %llu gstr %llu glyphs %llu gdust %llu dust %llu text %llu mask %llu hair %llu) no inflate, no lex/interpret; prepare %.4fs replay %.4fs\n",
-                    p->batches.size(), (unsigned long long)p->ncmds, (unsigned long long)p->npts, p->bytes,
-                    (unsigned long long)p->nfill, (unsigned long long)p->npathfill, (unsigned long long)p->ngstr,
-                    (unsigned long long)p->nglyphs, (unsigned long long)p->ngdust, (unsigned long long)p->ndust,
-                    (unsigned long long)p->ntext, (unsigned long long)p->nmask, (unsigned long long)p->nhair,
-                    tprep, trepl);
+        if (tr) {
+            double dt = now() - t0;
+            fprintf(stderr, "plan: reuse scale-independent (record %dx%d, target %dx%d, %zu ops: fill %llu stroke %llu text %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes; re-evaluated at target scale) no inflate, no lex/interpret; replay %.4fs\n",
+                    p->rec_w, p->rec_h, cv.w, cv.h, p->ops.size(), (unsigned long long)p->nfill,
+                    (unsigned long long)p->nstroke, (unsigned long long)p->ntext, (unsigned long long)p->nclip,
+                    (unsigned long long)p->nflush, p->states.size(), p->ctms.size(), p->bytes, dt);
+        }
         return true;
     }
 
@@ -2290,6 +2595,7 @@ private:
         std::vector<RecOp> ops;
         {
             Interp sub(doc_, cv_, pc_, Mat{});
+            sub.retain_ = false;
             sub.rec_ = &ops;
             sub.gs_.push_back(GState{});
             auto r = sub.run(Bytes{data->data(), data->size()}, *rr, 1);
@@ -2596,10 +2902,23 @@ private:
     PatternCtx own_pc_;
     PatternCtx *pc_;
     Mat pat_base_;  // pattern space parent: the page's default matrix, or the enclosing tile's
-    const bool retain_ = false;
     bool used_painter_ = false;
     bool plan_unsafe_ = false;
-    std::vector<std::shared_ptr<PBatch>> plan_batches_;
+    bool plan_suppress_ = false;
+    std::vector<PlanOp> plan_ops_;
+    std::vector<PlanState> plan_states_;
+    std::vector<PlanCtm> plan_ctms_;
+    std::vector<PlanClip> plan_clips_;
+    std::vector<Mat> plan_tms_;
+    std::vector<Pt> plan_ppts_;
+    std::vector<Verb> plan_pverbs_;
+    std::string plan_chars_;
+    std::vector<double> plan_dashes_;
+    std::vector<u64> plan_state_hashes_;
+    std::vector<u32> plan_state_table_;
+    u32 plan_last_state_ = UINT32_MAX;
+    std::unordered_map<u64, std::vector<u32>> plan_ctm_buckets_;
+    std::unordered_map<const SpanMask *, i32> plan_clip_map_;
     bool keep_feed_ = false;
 
     struct PatInfo {
@@ -2659,6 +2978,7 @@ private:
             pc_->active.insert(key);
             pc_->depth++;
             Interp sub(doc_, tc, pc_, t->to_tile);
+            sub.retain_ = false;
             TRY(rr, doc_.resolve(pi.res));
             double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
             auto r = sub.run_tile(Bytes{data->data(), data->size()}, rr, t->to_tile, bb);
@@ -2699,7 +3019,7 @@ private:
 
     // Paints mask `m` with the tiling pattern `pat`.
     Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga) {
-        plan_unsafe_ = true;  // paints directly onto the canvas (patterns/shadings are not in the batch chain)
+        plan_unsafe_ = true; plan_discard();  // paints directly onto the canvas (patterns/shadings are not in the batch chain)
         if (m.empty()) return true;
         if (pat.is(Kind::Dict)) {  // shading pattern (PatternType 2)
             TRY(pt, doc_.get(pat, st_.intern("PatternType")));
@@ -2788,6 +3108,7 @@ private:
                             for (double kx = kx0; kx <= kx1; kx++) {
                                 Mat cell = Mat{1, 0, 0, 1, kx * pi.xstep, ky * pi.ystep}.then(pi.m);
                                 Interp sub(doc_, cv_, pc_, cell);
+            sub.retain_ = false;
                                 double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
                                 (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb, clip0);
                             }
@@ -2809,6 +3130,7 @@ private:
                             for (double kx = kx0; kx <= kx1; kx++) {
                                 Mat cell = Mat{1, 0, 0, 1, kx * pi.xstep, ky * pi.ystep}.then(pi.m).then(shift);
                                 Interp sub(doc_, sc, pc_, cell);
+            sub.retain_ = false;
                                 double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
                                 (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb);
                             }
@@ -3718,7 +4040,7 @@ private:
     }
 
     Result<bool> shade(const Obj &res, Bytes name) {
-        plan_unsafe_ = true;  // shadings paint directly onto the canvas
+        plan_unsafe_ = true; plan_discard();  // shadings paint directly onto the canvas
         if (oc_hidden_) return true;
         TRY(sh, resource(res, "Shading", name));
         if (!sh.is(Kind::Dict) && !sh.is(Kind::Stream)) return true;
@@ -3832,7 +4154,7 @@ private:
     double tol() const { return 0.2; }
 
     void paint_polys(const Polys &p, Rule rule, const float col[3], float alpha) {
-        if (!(painter_ && !(g().bm && !getenv_nobm_))) plan_unsafe_ = true;  // direct/blend paint, not deferred
+        if (!(painter_ && !(g().bm && !getenv_nobm_))) { plan_unsafe_ = true; plan_discard(); }  // direct/blend paint, not deferred
         if (painter_ && !(g().bm && !getenv_nobm_)) {
             defer_fill(p, rule, col, alpha, g().clip);
             return;
@@ -4005,6 +4327,7 @@ private:
 
     u64 ft_n_ = 0, ft_cyc_ = 0, ft_pts_ = 0;
     void flush_text() {
+        if (recording_plan() && (tb_.active || db_.active)) plan_record_flush();
         flush_dots();
         if (!tb_.active) return;
         tb_.active = false;
@@ -4074,6 +4397,7 @@ private:
         if (oc_hidden_) return;
         if (rec_) { rec_fill(rule == Rule::EvenOdd); return; }
         flush_text();
+        if (recording_plan()) plan_record_fill(rule == Rule::EvenOdd ? 1 : 0);
         stats.fills++;
         if (painter_ && !g().fill_pattern && !(g().bm && !getenv_nobm_)) {
             defer_path_fill(path_, g().ctm, rule, g().fill, g().fa, g().clip);
@@ -4093,6 +4417,7 @@ private:
     void stroke() {
         if (oc_hidden_) return;
         if (rec_) { rec_stroke(); return; }
+        if (recording_plan()) plan_record_stroke();
         if (dot_stroke()) return;
         flush_text();
         stats.strokes++;
@@ -4174,7 +4499,7 @@ private:
             std::array<float, 3> c{g().stroke[0], g().stroke[1], g().stroke[2]};
             defer_mask(std::make_shared<SpanMask>(std::move(*mk)), c.data(), alpha, g().clip);
         } else {
-            plan_unsafe_ = true;
+            plan_unsafe_ = true; plan_discard();
             cv_.paint(*mk, g().stroke, alpha, g().clip.get());
         }
     }
@@ -4253,7 +4578,7 @@ private:
             std::array<float, 3> c{db_.col[0], db_.col[1], db_.col[2]};
             defer_mask(std::make_shared<SpanMask>(std::move(mk)), c.data(), db_.alpha, clip);
         } else {
-            plan_unsafe_ = true;
+            plan_unsafe_ = true; plan_discard();
             cv_.paint(mk, db_.col, db_.alpha, clip.get());
         }
     }
@@ -4533,7 +4858,8 @@ private:
     };
     std::unique_ptr<Jobs> jobs_;
     Jobs &jobs() {
-        if (!jobs_) jobs_ = std::make_unique<Jobs>(std::clamp(cpu_count() / 3, 2u, 4u));
+        if (!jobs_) jobs_ = std::make_unique<Jobs>(replaying_ ? std::clamp(cpu_count() / 2, 2u, 8u)
+                                                             : std::clamp(cpu_count() / 3, 2u, 4u));
         return *jobs_;
     }
     const bool no_hair_async_ = getenv("PARROCHA_NOHAIRASYNC") != nullptr;
@@ -4627,6 +4953,17 @@ private:
         flatten(path_, g().ctm, tol(), scratch_);
         SpanMask m = rasterize(scratch_, pending_clip_ ? Rule::EvenOdd : Rule::NonZero, cv_.w, cv_.h);
         auto nm = std::make_shared<SpanMask>(g().clip ? intersect(*g().clip, m) : std::move(m));
+        if (recording_plan()) {
+            i32 parent = -1;
+            if (g().clip) {
+                auto it = plan_clip_map_.find(g().clip.get());
+                if (it == plan_clip_map_.end()) {
+                    plan_unsafe_ = true;
+                    plan_discard();
+                } else parent = it->second;
+            }
+            if (recording_plan()) plan_record_clip(nm.get(), parent, pending_clip_ ? 1 : 0);
+        }
         g().clip = std::move(nm);
         pending_clip_ = -1;
     }
@@ -4916,13 +5253,20 @@ private:
 
     // Shows one string: glyph outlines go into one path, filled once (opaque same-colour glyphs paint the same
     // pixels as glyph-by-glyph painting, up to anti-aliasing at overlaps).
-    void show_text(const std::string &str) {
+    void show_text(std::string_view str) {
         tm_settle();
         if (oc_hidden_) return;
         GState &G = g();
         FontEntry *fe = G.font;
         if (!fe) { stats.skipped++; return; }
-        if (fe->t3) { show_text_t3(fe, str); return; }
+        if (fe->t3) {
+            plan_unsafe_ = true;
+            plan_discard();
+            show_text_t3(fe, str);
+            return;
+        }
+        if (recording_plan()) plan_record_text(str);
+        PlanSuppress plan_guard(plan_suppress_);
         if (fe->cid) { show_text_cid(fe, str); return; }
         bool ink = fe->outline() && G.tr != 3 && G.tr != 7;
         const double *fm = fe->fm();
@@ -4948,14 +5292,24 @@ private:
                 const bool tb_other = tb_.active && !(tb_.alpha == G.fa && tb_.clip == G.clip && tb_.col[0] == G.fill[0] &&
                                                       tb_.col[1] == G.fill[1] && tb_.col[2] == G.fill[2]);
                 if (painter_ && !tb_other && !no_text_defer_) {
-                    for (unsigned char ch : str) {
-                        if (!fe->dust_have[ch] && !fe->names[ch].empty()) {
-                            if (const GlyphPath *gp = fe->glyph_for(ch)) {
-                                const GlyphDust &gd = glyph_dust(gp);
-                                fe->dust_area[ch] = gd.area;
-                                fe->dust_cx[ch] = gd.cx;
-                                fe->dust_cy[ch] = gd.cy;
-                                fe->dust_have[ch] = true;
+                    if (fe->dust_left != 0) {
+                        if (fe->dust_left < 0) {
+                            int cnt = 0;
+                            for (int c = 0; c < 256; c++)
+                                if (!fe->names[c].empty() && !fe->dust_have[c] && fe->glyph_for((unsigned char)c)) cnt++;
+                            fe->dust_left = cnt;
+                        }
+                        for (unsigned char ch : str) {
+                            if (fe->dust_left <= 0) break;
+                            if (!fe->dust_have[ch] && !fe->names[ch].empty()) {
+                                if (const GlyphPath *gp = fe->glyph_for(ch)) {
+                                    const GlyphDust &gd = glyph_dust(gp);
+                                    fe->dust_area[ch] = gd.area;
+                                    fe->dust_cx[ch] = gd.cx;
+                                    fe->dust_cy[ch] = gd.cy;
+                                    fe->dust_have[ch] = true;
+                                    fe->dust_left--;
+                                }
                             }
                         }
                     }
@@ -4966,7 +5320,7 @@ private:
                     tmp_.tc = G.tc;
                     tmp_.tw = G.tw;
                     tmp_.th = G.th;
-                    tmp_.str = str;
+                    tmp_.str.assign(str.data(), str.size());
                     defer_gstr(GStrRec{D0, M0.a, M0.b, o0.x, o0.y, em, r, G.tfs, G.tc, G.tw, G.th, fe, 0, 0}, str, G.fill, G.fa, G.clip);
                     return;  // the current path was not touched
                 }
@@ -5069,7 +5423,7 @@ private:
 
 
     // Composite-font text: 2-byte codes = CIDs; glyph outlines into one path, filled once (like show_text).
-    void show_text_cid(FontEntry *fe, const std::string &str) {
+    void show_text_cid(FontEntry *fe, std::string_view str) {
         GState &G = g();
         bool ink = fe->outline() && G.tr != 3 && G.tr != 7;
         const double *fm = fe->fm();
@@ -5113,7 +5467,9 @@ private:
 
     // Type 3 text: each glyph's CharProc runs as a content stream under FontMatrix × text rendering matrix.
     int t3_depth_ = 0;
-    void show_text_t3(FontEntry *fe, const std::string &str) {
+    void show_text_t3(FontEntry *fe, std::string_view str) {
+        plan_unsafe_ = true;
+        plan_discard();
         flush_text();
         const bool draw = g().tr != 3 && g().tr != 7 && fe->t3procs.is(Kind::Dict) && t3_depth_ < 8;
         for (unsigned char ch : str) {
@@ -5241,7 +5597,7 @@ private:
             defer_gdust(GDustRec{bx0, by0, b, inv}, G.fill, G.fa, G.clip);
             return true;
         }
-        plan_unsafe_ = true;
+        plan_unsafe_ = true; plan_discard();
         dust_cover(cv_, G.clip.get(), bx0, by0, b, inv, G.fill, G.fa);
         return true;
     }
@@ -5382,6 +5738,8 @@ private:
     // Soft mask (§11.6.5.2): the mask group is rendered at page resolution over its backdrop; its luminosity
     // (or alpha) becomes fractional clip coverage, so every later paint in this graphics state is masked.
     Result<bool> apply_smask(const Obj &sm, const Obj &res) {
+        plan_unsafe_ = true;
+        plan_discard();
         TRY(so, doc_.get(sm, st_.intern("S")));
         TRY(gf, doc_.get(sm, st_.intern("G")));
         if (!so.is(Kind::Name) || !gf.is(Kind::Stream)) return true;
@@ -5444,6 +5802,7 @@ private:
                     pc_->active.insert(key);
                     pc_->depth++;
                     Interp sub(doc_, *tc, pc_, pat_base_);
+            sub.retain_ = false;
                     Mat shift{1, 0, 0, 1, -double(bx0), -double(by0)};
                     (void)sub.run_tile(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : res, mm.then(shift), bb);
                     pc_->depth--;
@@ -5560,7 +5919,7 @@ private:
     // neutral (alpha 1, Normal, no clip), and each instance composites it with its own blend mode, alpha and
     // clip/soft mask, as a group is composited. Rotated or reflected copies of a group reuse the same texture.
     bool form_texture(const Obj &xo, const double v[4], const Obj &parent_res, const Rect &dr, bool group = false) {
-        plan_unsafe_ = true;  // texture build/paint bypasses the display list
+        plan_unsafe_ = true; plan_discard();  // texture build/paint bypasses the display list
         double ext = std::fmax(dr.x1 - dr.x0, dr.y1 - dr.y0);
         static const bool no_big = getenv("PARROCHA_NOBIGTEX") != nullptr;
         if (ext > 64 && (!group || no_big || !(ext <= 2048))) return false;
@@ -5626,6 +5985,7 @@ private:
                 pc_->active.insert(id);
                 pc_->depth++;
                 Interp sub(doc_, tc, pc_, m);
+            sub.retain_ = false;
                 double bb[4] = {x0, y0, x1, y1};
                 GState base = G;
                 base.clip.reset();
@@ -5735,6 +6095,7 @@ private:
                 pc_->active.insert(key);
                 pc_->depth++;
                 Interp sub(doc_, tc, pc_, m);
+            sub.retain_ = false;
                 double bb[4] = {x0, y0, x1, y1};
                 auto r = sub.run_tile(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : parent_res, m, bb);
                 pc_->depth--;
@@ -5758,7 +6119,7 @@ private:
     // source row and filled as rows come out, so memory stays bounded whatever the image size.
     // xo: the image stream, or (inline images) a dictionary with full key names and the raw data in `inl`.
     Result<bool> draw_image(const Obj &xo, const Obj &res, const Bytes *inl = nullptr) {
-        plan_unsafe_ = true;  // images paint directly onto the canvas
+        plan_unsafe_ = true; plan_discard();  // images paint directly onto the canvas
         if (oc_hidden_) return true;
         flush_text();
         auto num = [&](const char *k, i64 dflt) -> i64 {
@@ -6051,6 +6412,8 @@ private:
             stats.skipped++;
             return true;
         }
+        plan_unsafe_ = true;  // form textures/sub-interpreters paint outside the deferred display list
+        plan_discard();
         if (depth >= 64) return fail(Err::Budget, "form nesting too deep");
         // Cycle guard: identify the form by its stream index in the store.
         i64 id = i64(xo.u);
@@ -6343,7 +6706,10 @@ private:
                 if (need(6)) {
                     Mat m{arg(0, 6), arg(1, 6), arg(2, 6), arg(3, 6), arg(4, 6), arg(5, 6)};
                     Mat r = m.then(g().ctm);
-                    if (r.finite()) g().ctm = r;
+                    if (r.finite()) {
+                        g().ctm = r;
+                        if (recording_plan()) g().plan_ctm = plan_ctm_add(g().plan_ctm, m);
+                    }
                 }
             } else if (opc == opcode("f*")) { fill(Rule::EvenOdd); end_path(); }
             else if (opc == opcode("B*")) { fill(Rule::EvenOdd); stroke(); end_path(); }
@@ -6523,36 +6889,39 @@ u64 plan_interpret_count() { return g_plan_interprets.load(std::memory_order_rel
 
 Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &base, Canvas &cv) {
     const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
-    if (getenv("PARROCHA_RETAIN") != nullptr) {
-        const u64 pk = page_obj_key(page.page);
+    const bool retain_on = getenv("PARROCHA_RETAIN") != nullptr;
+    const u64 pk = page_obj_key(page.page);
+    if (retain_on) {
         if (auto pv = doc.page_plan(pk)) {
             RenderStats st;
             if (Interp::replay_plan(doc, cv, base, pv, &st)) {
                 g_plan_replays.fetch_add(1, std::memory_order_relaxed);
                 return st;
             }
+            // A failed replay never reuses stale device-space state: evict the old plan before re-recording so
+            // the old and replacement plans never coexist in memory.
+            if (tr) fprintf(stderr, "plan: replay failed -> re-interpret (old plan evicted)\n");
+            doc.set_page_plan(pk, nullptr);
+            pv.reset();
         }
     }
     g_plan_interprets.fetch_add(1, std::memory_order_relaxed);
     if (!getenv("PARROCHA_NONESTED") && nested_candidate(doc, page)) {
         Interp nin(doc, cv);
+        nin.retain_ = false;
         auto r = nin.try_nested(page, base);
         if (r && *r) return nin.stats;
     }
     Interp in(doc, cv);
     TRYV(in.run_page(page, base));
-    if (getenv("PARROCHA_RETAIN") != nullptr) {
+    if (retain_on) {
         auto plan = in.snapshot_plan(base, cv.w, cv.h);
-        const u64 pk = page_obj_key(page.page);
         if (plan) {
             if (tr)
-                fprintf(stderr, "plan: retained page (%zu batches, %llu cmds, %llu pts, %zu bytes; fill %llu pathfill %llu gstr %llu glyphs %llu gdust %llu dust %llu text %llu mask %llu hair %llu)\n",
-                        plan->batches.size(), (unsigned long long)plan->ncmds, (unsigned long long)plan->npts,
-                        plan->bytes, (unsigned long long)plan->nfill, (unsigned long long)plan->npathfill,
-                        (unsigned long long)plan->ngstr, (unsigned long long)plan->nglyphs,
-                        (unsigned long long)plan->ngdust, (unsigned long long)plan->ndust,
-                        (unsigned long long)plan->ntext, (unsigned long long)plan->nmask,
-                        (unsigned long long)plan->nhair);
+                fprintf(stderr, "plan: retained page (%zu ops: fill %llu stroke %llu text %llu clip %llu flush %llu; %zu states, %zu ctms, %zu bytes)\n",
+                        plan->ops.size(), (unsigned long long)plan->nfill, (unsigned long long)plan->nstroke,
+                        (unsigned long long)plan->ntext, (unsigned long long)plan->nclip, (unsigned long long)plan->nflush,
+                        plan->states.size(), plan->ctms.size(), plan->bytes);
             doc.set_page_plan(pk, std::move(plan));
         } else if (tr) {
             fprintf(stderr, "plan: not retained (%s)\n", in.plan_block_reason());
