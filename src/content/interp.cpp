@@ -2189,6 +2189,10 @@ public:
         int scache_w = 0, scache_h = 0;
         std::vector<PlanStrokeBatch> scache;
         size_t scache_bytes = 0;
+        // Compact tile-replay helpers (built with the index): op indices of flush/stroke ops that must always be
+        // visited, and the first fill/stroke/flush after each non-cached dot stroke where its dot batch flushes.
+        std::vector<u32> misc;
+        std::vector<u32> db_flush;
     };
     enum TextClass : u8 { TX_None, TX_Dust, TX_Outline, TX_Other };
     static TextClass plan_text_class(const Plan &p, const PlanOp &o, const std::vector<Mat> &ctms) {
@@ -2450,8 +2454,11 @@ public:
             gx1 = std::max(gx1, x1); gy1 = std::max(gy1, y1);
         };
         bool any = false;
+        p.misc.clear();
+        p.db_flush.clear();
         for (size_t i = 0; i < n && !ix.unfiltered; i++) {
             const PlanOp &o = p.ops[i];
+            if (o.kind == PL_Flush || o.kind == PL_Stroke) p.misc.push_back(u32(i));
             if (o.kind == PL_Flush) continue;
             if (o.state >= p.states.size()) { ix.unfiltered = true; break; }
             const PlanState &st = p.states[o.state];
@@ -2503,6 +2510,12 @@ public:
                 add_bbox(i, bx0, by0, bx1, by1);
                 any = true;
             }
+        }
+        for (u32 si : p.misc) {
+            if (p.ops[si].kind != PL_Stroke || !plan_path_is_dot_stroke(p, p.ops[si])) continue;
+            size_t j = size_t(si) + 1;
+            while (j < n && p.ops[j].kind == PL_Text) j++;
+            if (j < n) p.db_flush.push_back(u32(j));
         }
         if (ix.unfiltered || !any) {
             ix.bytes = ix.box.size() * sizeof(PlanIndexOp);
@@ -2556,7 +2569,8 @@ public:
 
     // Selects the plan ops whose indexed page-user bbox can cover pixels of `tile` (device logical coords) under
     // `base`. Returns false when no filtering is possible (then every op must be replayed).
-    static bool plan_select_tile(Plan &p, const Mat &base, const Rect &tile, std::vector<u8> &sel, size_t &nsel) {
+    static bool plan_select_tile(Plan &p, const Mat &base, const Rect &tile, std::vector<u8> &sel, size_t &nsel,
+                                 std::vector<u32> *ids) {
         sel.assign(p.ops.size(), 0);
         nsel = 0;
         if (!p.index.built) plan_index_build(p);
@@ -2600,6 +2614,7 @@ public:
             }
             sel[id] = 1;
             nsel++;
+            if (ids) ids->push_back(id);
         };
         for (u32 id : ix.large) test(id);
         for (int cy = cy0; cy <= cy1; cy++)
@@ -2756,8 +2771,6 @@ public:
             if (st.ctm >= ctms.size()) return false;
             double ex = ctms[st.ctm].expansion();
             if (!(ex > 0) || !std::isfinite(ex)) continue;
-            double ww = st.width > 0 ? st.width : 1.0 / ex;
-            if (!(ww * ex < 0.25)) continue;
             if (plan_path_is_dot_stroke(p, o)) continue;
             cacheable[i] = 1;
         }
@@ -2920,22 +2933,22 @@ public:
         double tcl1 = tr ? now() : 0;
         // Tile filtering: only ops whose indexed page-user bbox can reach the requested device tile are replayed.
         std::vector<u8> selected;
+        std::vector<u32> sel_ids;
         size_t nsel = p->ops.size();
         bool filtered = false;
         if (tile_rect) {
-            if (plan_select_tile(*p, base, *tile_rect, selected, nsel)) filtered = true;
+            if (plan_select_tile(*p, base, *tile_rect, selected, nsel, &sel_ids)) filtered = true;
             else nsel = p->ops.size();
         }
         double tsel1 = tr ? now() : 0;
         double tops0 = tsel1;
         size_t nsel_fill = 0, nsel_stroke = 0, nsel_text = 0;
         if (filtered)
-            for (size_t k = 0; k < p->ops.size(); k++)
-                if (selected[k]) {
-                    if (p->ops[k].kind == PL_Fill) nsel_fill++;
-                    else if (p->ops[k].kind == PL_Stroke) nsel_stroke++;
-                    else if (p->ops[k].kind == PL_Text) nsel_text++;
-                }
+            for (u32 k : sel_ids) {
+                if (p->ops[k].kind == PL_Fill) nsel_fill++;
+                else if (p->ops[k].kind == PL_Stroke) nsel_stroke++;
+                else if (p->ops[k].kind == PL_Text) nsel_text++;
+            }
         auto mat_eq = [](const Mat &a, const Mat &b) {
             return a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.e == b.e && a.f == b.f;
         };
@@ -2977,16 +2990,13 @@ public:
             std::shared_ptr<SpanMask> cl = b.clip >= 0 ? cms[size_t(b.clip)] : nullptr;
             in.defer_mask(b.mask, b.col, b.alpha, cl);
         };
-        for (size_t oi = 0; oi < p->ops.size(); oi++) {
-            if (use_cache)
-                while (cached_i < p->tcache.size() && p->tcache[cached_i].trigger <= oi)
-                    paint_cached(p->tcache[cached_i++]);
+        auto do_op = [&](size_t oi) {
             const PlanOp &o = p->ops[oi];
             if (o.kind == PL_Text && filtered && selected[oi]) n_text_sel++;
-            // A cached outline-text op is replaced by its batch mask (painted at its trigger index above).
+            // A cached outline-text op is replaced by its batch mask (painted at its trigger index).
             const TextClass optc = o.kind == PL_Text && use_cache ? TextClass(p->tcache_cls[oi])
                                  : o.kind == PL_Text ? plan_text_class(*p, o, ctms) : TX_None;
-            if (use_cache && o.kind == PL_Text && optc == TX_Outline) continue;
+            if (use_cache && o.kind == PL_Text && optc == TX_Outline) return;
             if (o.kind == PL_Stroke && use_scache) {
                 while (scached_i < p->scache.size() && p->scache[scached_i].op < oi) scached_i++;
                 if (scached_i < p->scache.size() && p->scache[scached_i].op == oi) {
@@ -2999,7 +3009,7 @@ public:
                     } else if (in.tb_.active || in.db_.active) {
                         in.flush_text();
                     }
-                    continue;
+                    return;
                 }
             }
             if (filtered && o.kind != PL_Flush && !selected[oi]) {
@@ -3021,7 +3031,7 @@ public:
                         }
                     }
                 }
-                if (skip_op) continue;
+                if (skip_op) return;
             }
             switch (o.kind) {
             case PL_Flush:
@@ -3050,10 +3060,32 @@ public:
                 in.show_text(std::string_view(p->chars.data() + o.a, o.b));
                 break;
             }
-        }
-        if (use_cache)
-            while (cached_i < p->tcache.size() && p->tcache[cached_i].trigger <= p->ops.size())
+        };
+        auto paint_triggers = [&](size_t upto) {
+            if (!use_cache) return;
+            while (cached_i < p->tcache.size() && p->tcache[cached_i].trigger <= upto)
                 paint_cached(p->tcache[cached_i++]);
+        };
+        if (filtered && use_cache) {
+            // Compact tile replay: visit only the selected ops and the ops whose side effects (text flushes, dot
+            // batch boundaries, cached stroke triggers) must still be honoured, in ascending op order.
+            std::vector<u32> todo = sel_ids;
+            todo.insert(todo.end(), p->misc.begin(), p->misc.end());
+            todo.insert(todo.end(), p->db_flush.begin(), p->db_flush.end());
+            std::sort(todo.begin(), todo.end());
+            todo.erase(std::unique(todo.begin(), todo.end()), todo.end());
+            for (u32 oi : todo) {
+                paint_triggers(oi);
+                do_op(oi);
+            }
+            paint_triggers(p->ops.size());
+        } else {
+            for (size_t oi = 0; oi < p->ops.size(); oi++) {
+                paint_triggers(oi);
+                do_op(oi);
+            }
+            paint_triggers(p->ops.size());
+        }
         double tloop = tr ? now() : 0;
         if (!p->ops.empty()) in.stop_painter();
         double tops1 = tr ? now() : 0;
@@ -5076,6 +5108,20 @@ private:
             sync_canvas();
             SpanMask mk = rasterize(out, Rule::NonZero, cv_.w, cv_.h);
             if (!paint_pattern(mk, g().stroke_pat, alpha)) stats.skipped++;
+            return;
+        }
+        if (collect_stroke_batches_) {
+            // Replay cache build at the record base: the same mask paint_polys would rasterise, stored once.
+            SpanMask mk;
+            if (!small_cover(out, mk) && !rect_mask(out, mk)) mk = rasterize(out, Rule::NonZero, cv_.w, cv_.h);
+            PlanStrokeBatch b;
+            b.op = collect_trigger_;
+            auto it = collect_clip_ids_.find(g().clip.get());
+            b.clip = it == collect_clip_ids_.end() ? -1 : it->second;
+            std::copy(g().stroke, g().stroke + 3, b.col);
+            b.alpha = alpha;
+            b.mask = std::make_shared<SpanMask>(std::move(mk));
+            collect_stroke_batches_->push_back(std::move(b));
             return;
         }
         paint_polys(out, Rule::NonZero, g().stroke, alpha);
