@@ -1145,9 +1145,13 @@ static bool poly_inside(const Polys &p, double x, double y, bool eo, const std::
 }
 
 // Stable identity of a page object for the per-document content cache and retained-plan store.
+// References are keyed by object number; direct composite objects by their unique Store start index and kind
+// (never a hash/XOR of several fields, which would let two different dictionaries collide).
 static u64 page_obj_key(const Obj &o) {
-    if (o.is(Kind::Ref)) return u64(o.i) * 2 + 1;
-    return ((o.u << 2) ^ (u64(o.a) << 1) ^ u64(o.kind)) | 0;
+    if (o.is(Kind::Ref)) return (u64(o.i) << 1) | 1;  // odd: indirect reference
+    if (o.is(Kind::String) || o.is(Kind::Array) || o.is(Kind::Dict) || o.is(Kind::Stream))
+        return (u64(o.u) << 6) | (u64(o.kind) << 1);  // even: store start index + kind, unique per object
+    return 0;
 }
 static u64 page_content_key(const PageInfo &pg) { return (u64(1) << 63) | page_obj_key(pg.page); }
 
@@ -7749,9 +7753,12 @@ Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &ba
         auto r = nin.try_nested(page, base);
         if (r && *r) return nin.stats;
     }
+    // A page already rejected by the retention budget is not re-recorded and discarded on every render.
+    const bool known_unretainable = retain_on && doc.plan_known_unretainable(pk);
     Interp in(doc, cv);
+    if (known_unretainable) in.retain_ = false;
     TRYV(in.run_page(page, base));
-    if (retain_on) {
+    if (retain_on && !known_unretainable) {
         auto plan = in.snapshot_plan(base, cv.w, cv.h);
         if (plan) {
             if (tr)
