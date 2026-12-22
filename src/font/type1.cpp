@@ -424,6 +424,20 @@ bool Type1Font::run(const std::vector<u8> &cs, GlyphPath &out, int depth, T1Stat
     return true;
 }
 
+size_t Type1Font::memory_bytes() {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t b = sizeof(*this) + cache_.bucket_count() * sizeof(void *);
+    for (const auto &v : subrs_) b += v.capacity();
+    for (const auto &kv : charstrings_) b += kv.first.capacity() + kv.second.capacity();
+    for (const std::string &s : encoding_) b += s.capacity();
+    for (const auto &kv : cache_) {
+        b += kv.first.capacity();
+        if (!kv.second) continue;
+        b += sizeof(GlyphPath) + kv.second->verbs.capacity() + kv.second->pts.capacity() * sizeof(float);
+    }
+    return b;
+}
+
 const GlyphPath *Type1Font::glyph(const std::string &name) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = cache_.find(name);

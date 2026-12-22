@@ -19,6 +19,7 @@ public:
     bool has_cmap(u16 platform, u16 encoding) const;
     double advance(u32 gid) const;  // in glyph units
     u32 num_glyphs() const { return num_glyphs_; }
+    size_t memory_bytes() const;  // decoded buffer + cached outlines (plan retention accounting)
     double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};  // 1 / unitsPerEm
 
 private:
@@ -41,6 +42,7 @@ public:
     u32 gid_of_cid(u32 cid) const;   // CID-keyed: charset maps CID → GID; otherwise identity
     std::string builtin_name(int code) const;  // from the font's encoding
     bool cid_keyed() const { return cid_; }
+    size_t memory_bytes() const;  // decoded buffer + cached outlines (plan retention accounting)
     double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};
 
 private:

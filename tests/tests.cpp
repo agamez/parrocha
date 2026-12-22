@@ -486,6 +486,59 @@ static void retained_op_roundtrip(const std::string &pdf, const char *tag) {
     unlink(path);
 }
 
+// A page with small text at the record scale (dust glyphs, no trailing PL_Flush recorded) replayed at a
+// larger scale must flush the outline text batch before stopping the painter.
+static void retained_dust_tail() {
+    const std::string c = "BT /F1 4 Tf 10 100 Td (Hello) Tj ET\n";
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    objs.push_back("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R "
+                   "/Resources << /Font << /F1 5 0 R >> >> >>");
+    objs.push_back(stream_obj("", c));
+    objs.push_back("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    const std::string pdf = assemble_pdf(objs);
+    char path[] = "/tmp/parrocha_dust_test_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(write(fd, pdf.data(), pdf.size()) == ssize_t(pdf.size()));
+    close(fd);
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_INFLATECACHE");
+    auto doe = Document::open(path);
+    CHECK(doe.has_value());
+    if (!doe) { unlink(path); return; }
+    auto pe = (*doe)->page(0);
+    CHECK(pe.has_value());
+    if (!pe) { unlink(path); return; }
+    auto off16 = render_page(**doe, *pe, 16);
+    auto off256 = render_page(**doe, *pe, 256);
+    CHECK(off16.has_value() && off256.has_value());
+    if (!off16 || !off256) { unlink(path); return; }
+    setenv("PARROCHA_RETAIN", "1", 1);
+    setenv("PARROCHA_INFLATECACHE", "1", 1);
+    auto doc = Document::open(path);
+    CHECK(doc.has_value());
+    if (!doc) { unlink(path); return; }
+    auto page = (*doc)->page(0);
+    CHECK(page.has_value());
+    if (!page) { unlink(path); return; }
+    const u64 i0 = plan_interpret_count(), r0 = plan_replay_count();
+    auto first = render_page(**doc, *page, 16);
+    CHECK(first.has_value());
+    if (first) CHECK(first->rgb == off16->rgb);
+    CHECK(plan_interpret_count() == i0 + 1 && plan_replay_count() == r0);
+    auto cross = render_page(**doc, *page, 256);
+    CHECK(cross.has_value());
+    if (cross) CHECK(cross->rgb == off256->rgb);
+    CHECK(plan_interpret_count() == i0 + 1 && plan_replay_count() == r0 + 1);
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_INFLATECACHE");
+    unlink(path);
+}
+
 static void retained_form() { retained_op_roundtrip(form_pdf(), "form"); }
 static void retained_pattern() { retained_op_roundtrip(pattern_pdf(), "pattern"); }
 static void retained_image() { retained_op_roundtrip(image_pdf(), "image"); }
@@ -635,6 +688,144 @@ static void tile_render() {
     unlink(path);
 }
 
+// Tall overlapping triangles across a tile boundary: a culled middle fill of another colour (page 0) and a
+// culled middle fill of the same colour (page 1) must not change the Canvas colour-run boundaries.
+static std::string tri_run_pdf() {
+    auto tri = [](double x0, double x1) {
+        char b[160];
+        snprintf(b, sizeof b, "%.3f 0 m %.3f 0 l %.3f 100 l h f\n", x0, x1, (x0 + x1) * 0.5);
+        return std::string(b);
+    };
+    const std::string c1 = "1 0 0 rg\n" + tri(30, 90) + "0 0 1 rg\n" + tri(5, 40) + "1 0 0 rg\n" + tri(45, 100);
+    const std::string c2 = "1 0 0 rg\n" + tri(30, 90) + tri(5, 40) + tri(45, 100);
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    objs.push_back("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R /Resources << >> >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R /Resources << >> >>");
+    objs.push_back(stream_obj("", c1));
+    objs.push_back(stream_obj("", c2));
+    return assemble_pdf(objs);
+}
+
+// A page whose stream is a nested-clip candidate (large content, >= 8 clips, no Q/BT/Do/sh/gs early). The
+// nested renderer (4x4 sampling) draws it differently from the normal area-coverage interpreter.
+static std::string nested_pdf() {
+    std::string c;
+    char b[256];
+    for (int i = 0; i < 10; i++) {
+        double x = 5 + i * 0.7, y = 4 + i * 0.9;
+        snprintf(b, sizeof b, "%.3f %.3f m %.3f %.3f l %.3f %.3f l %.3f %.3f l h W n\n", x, y, 95 - i * 0.5,
+                 10.0 + i, 90 - i * 0.3, 96 - i * 0.7, 12 + i * 0.4, 88 - i * 0.6);
+        c += b;
+    }
+    c += "0 0 1 rg 0 0 100 100 re f\n0.5 0 0.5 rg 0 0 100 100 re f\n%";
+    c.append(61000, 'x');
+    c += "\n";
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    objs.push_back("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << >> >>");
+    objs.push_back(stream_obj("", c));
+    return assemble_pdf(objs);
+}
+
+static void tile_run_bands() {
+    const std::string pdf = tri_run_pdf();
+    char path[] = "/tmp/parrocha_runband_test_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(write(fd, pdf.data(), pdf.size()) == ssize_t(pdf.size()));
+    close(fd);
+    auto crop_eq = [](const Pixmap &full, const Pixmap &tile, int x0, int y0) {
+        for (int y = 0; y < tile.h; y++)
+            for (int x = 0; x < tile.w; x++)
+                for (int k = 0; k < 3; k++)
+                    if (tile.rgb[(size_t(y) * tile.w + x) * 3 + k] != full.rgb[(size_t(y0 + y) * full.w + (x0 + x)) * 3 + k])
+                        return false;
+        return true;
+    };
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_INFLATECACHE");
+    setenv("PARROCHA_RETAIN", "1", 1);
+    setenv("PARROCHA_INFLATECACHE", "1", 1);
+    setenv("PARROCHA_TILES", "1", 1);
+    auto doc = Document::open(path);
+    CHECK(doc.has_value());
+    if (!doc) { unlink(path); return; }
+    for (int pg = 0; pg < 2; pg++) {
+        auto pi = (*doc)->page(pg);
+        CHECK(pi.has_value());
+        if (!pi) continue;
+        auto full = render_page(**doc, *pi, 64);
+        CHECK(full.has_value());
+        if (!full) continue;
+        for (int ty = 0; ty < 2; ty++)
+            for (int tx = 0; tx < 2; tx++) {
+                int x0 = tx * full->w / 2, x1 = (tx + 1) * full->w / 2;
+                int y0 = ty * full->h / 2, y1 = (ty + 1) * full->h / 2;
+                auto t = render_tile(**doc, *pi, 64, x0, y0, x1, y1);
+                CHECK(t.has_value());
+                if (t) CHECK(crop_eq(*full, *t, x0, y0));
+            }
+    }
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_INFLATECACHE");
+    unlink(path);
+}
+
+static void tile_nested() {
+    const std::string pdf = nested_pdf();
+    char path[] = "/tmp/parrocha_nested_tile_test_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(write(fd, pdf.data(), pdf.size()) == ssize_t(pdf.size()));
+    close(fd);
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_INFLATECACHE");
+    auto doe = Document::open(path);
+    CHECK(doe.has_value());
+    if (!doe) { unlink(path); return; }
+    auto pe = (*doe)->page(0);
+    CHECK(pe.has_value());
+    if (!pe) { unlink(path); return; }
+    auto ref = render_page(**doe, *pe, 64);
+    CHECK(ref.has_value());
+    if (!ref) { unlink(path); return; }
+    setenv("PARROCHA_RETAIN", "1", 1);
+    setenv("PARROCHA_INFLATECACHE", "1", 1);
+    setenv("PARROCHA_TILES", "1", 1);
+    auto doc = Document::open(path);
+    CHECK(doc.has_value());
+    if (!doc) { unlink(path); return; }
+    auto page = (*doc)->page(0);
+    CHECK(page.has_value());
+    if (!page) { unlink(path); return; }
+    // Tile-first must not record a plan for a nested-clip page (the full path would replay it instead of
+    // running the nested renderer) and tiles must equal the nested full-page crop byte for byte.
+    auto tile = render_tile(**doc, *page, 64, 17, 23, 57, 51);
+    CHECK(tile.has_value());
+    if (!tile) { unlink(path); return; }
+    CHECK((*doc)->plan_page_count() == 0);
+    for (int y = 0; y < tile->h; y++)
+        for (int x = 0; x < tile->w; x++)
+            for (int k = 0; k < 3; k++)
+                CHECK(tile->rgb[(size_t(y) * tile->w + x) * 3 + k] ==
+                      ref->rgb[(size_t(23 + y) * ref->w + (17 + x)) * 3 + k]);
+    auto full = render_page(**doc, *page, 64);
+    CHECK(full.has_value());
+    if (full) CHECK(full->rgb == ref->rgb);
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_INFLATECACHE");
+    unlink(path);
+}
+
 static void plan_lru() {
     const int npages = 4, fills = 1200;  // ~284 KB plan/page: 3 fit in 1 MiB, 4th forces eviction
     const std::string pdf = multi_pdf(npages, fills);
@@ -714,10 +905,13 @@ int main() {
     lexer();
     inflate_tests();
     retained_plan();
+    retained_dust_tail();
     retained_form();
     retained_pattern();
     retained_image();
     tile_render();
+    tile_run_bands();
+    tile_nested();
     plan_lru();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;

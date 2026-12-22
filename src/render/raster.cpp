@@ -1031,14 +1031,13 @@ void Canvas::fill(const Polys &p, Rule rule, const float color[3], float alpha, 
     const bool joins = !q_.empty() ? std::memcmp(q_.back().c, color, sizeof q_.back().c) == 0
                                    : std::memcmp(last_small_c_, color, sizeof last_small_c_) == 0;
     std::memcpy(last_small_c_, color, sizeof last_small_c_);
-    const bool would_queue = (rows >= 24) || joins;
-    if (off || (!would_queue && !queue_small_fills) || cpu_count() < 2) {
+    if (off || (!(rows >= 24) && !joins) || cpu_count() < 2) {
         if (!q_.empty()) drain();
         SpanMask m = rasterize(p, rule, w, h);
         paint(m, color, alpha, clip.get());
         return;
     }
-    q_.push_back(QFill{p, rule, {color[0], color[1], color[2]}, alpha, clip, queue_small_fills && !would_queue});
+    q_.push_back(QFill{p, rule, {color[0], color[1], color[2]}, alpha, clip});
     q_pts_ += p.pts.size();
     if (q_.size() >= 1024 || q_pts_ >= (size_t(1) << 22)) drain();
 }
@@ -1080,10 +1079,7 @@ void Canvas::drain() {
     static const bool noseam = getenv("PARROCHA_NOSEAMLESS") != nullptr;
     std::vector<size_t> run_end(n);
     for (size_t i = n; i-- > 0;)
-        run_end[i] = i + 1 < n && !noseam && !q[i].isolated && !q[i + 1].isolated &&
-                             std::memcmp(q[i].c, q[i + 1].c, sizeof q[i].c) == 0
-                         ? run_end[i + 1]
-                         : i + 1;
+        run_end[i] = i + 1 < n && !noseam && std::memcmp(q[i].c, q[i + 1].c, sizeof q[i].c) == 0 ? run_end[i + 1] : i + 1;
     auto band = [&](int ya, int yb) {
         std::vector<float> sc, sa, pr;  // per row: Σ coverage, Σ coverage·alpha, Π(1 − coverage·alpha)
         std::vector<i32> cx0, cx1, ctouch;

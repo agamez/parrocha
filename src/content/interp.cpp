@@ -422,6 +422,18 @@ struct FontEntry {
         }
         return v == 1 ? nullptr : reinterpret_cast<const GlyphPath *>(v);
     }
+    // Approximate heap bytes owned by this page's retained font entry (buffers, caches, names). Used by the
+    // plan byte budget; glyph caches grow lazily after snapshot and that later growth is not tracked here.
+    size_t retained_bytes() {
+        size_t b = sizeof(FontEntry);
+        for (const std::string &n : names) b += n.capacity();
+        b += cid2gid.capacity() * sizeof(u16);
+        b += cidw.size() * (sizeof(u32) + sizeof(double) + 2 * sizeof(void *));
+        if (tt) b += tt->memory_bytes();
+        if (cff) b += cff->memory_bytes();
+        if (t1) b += t1->memory_bytes();
+        return b;
+    }
 };
 
 
@@ -1251,7 +1263,7 @@ public:
     // per-glyph loop reads, captured when the string is shown.
     struct GStrRec { Mat D0; double m0a, m0b, ox, oy, em, r, tfs, tc, tw, th; const FontEntry *fe; u32 s, n; };
     struct PCmd {
-        enum Kind : u8 { Fill, PathFill, Dust, GDust, GStr, Text, Mask, HairFut } kind;
+        enum Kind : u8 { Fill, PathFill, Dust, GDust, GStr, Text, Mask, HairFut, Break } kind;
         Mat m;  // PathFill: user space to device
         const Plan *replay_plan_src = nullptr;  // PathFill: raw path lives in plan pverbs/ppts
         u8 rule = 0;
@@ -1450,6 +1462,18 @@ public:
         c.clip = clip_index(clip);
         c.a = u32(pb_->masks.size());
         pb_->masks.push_back(std::move(mask));
+        pb_->cmds.push_back(c);
+        if (pb_->full()) push_batch();
+    }
+    // Culled replay op: keeps Canvas queue/colour-run state aligned with a full render without painting.
+    // drain: earlier queued fills are flushed (a non-fill paint would drain the queue); set_col: the last fill
+    // colour is updated as the culled fill would have done.
+    void defer_break(const float *col, bool drain, bool set_col) {
+        if (!pb_) return;
+        PCmd c;
+        c.kind = PCmd::Break;
+        c.rule = u8((drain ? 1 : 0) | (set_col ? 2 : 0));
+        if (col && set_col) std::copy(col, col + 3, c.col);
         pb_->cmds.push_back(c);
         if (pb_->full()) push_batch();
     }
@@ -1705,6 +1729,10 @@ public:
             }
             case PCmd::Mask:
                 cv_.paint(*b.masks[c.a], c.col, c.alpha, b.clips[c.clip].get());
+                break;
+            case PCmd::Break:
+                if (c.rule & 1) cv_.drain();
+                if (c.rule & 2) cv_.note_colour(c.col);
                 break;
             case PCmd::HairFut: {
                 const std::optional<SpanMask> &mk = b.hair[c.a].get();
@@ -2167,6 +2195,11 @@ public:
         std::vector<u32> cell_off;
         std::vector<u32> cell_ops;
         std::vector<u32> large;
+        // Culled-gap summary for compact tile replay (same-scale, cached text classes): effective gap breaks,
+        // last fill before each op, and the start of each consecutive same-colour fill block.
+        bool gap_ready = false;
+        std::vector<u32> gap_pref_nf, gap_last_fill, gap_run_start;
+        size_t gap_bytes = 0;
         size_t bytes = 0;
     };
     // Cached outline-text batch masks at the plan's record scale (built once with PARROCHA_TILES). Text batches
@@ -2857,6 +2890,46 @@ public:
         return true;
     }
 
+    // Precomputes the culled-gap queries used by compact tile replay: which ops break a Canvas colour run,
+    // the last fill before each op, and the start of each same-colour fill block (transparent text is ignored).
+    static void plan_build_gap_index(Plan &p) {
+        PlanIndex &ix = p.index;
+        ix.gap_ready = false;
+        ix.gap_pref_nf.clear();
+        ix.gap_last_fill.clear();
+        ix.gap_run_start.clear();
+        ix.gap_bytes = 0;
+        if (!p.tcache_valid || p.tcache_cls.size() != p.ops.size()) return;
+        const size_t n = p.ops.size();
+        ix.gap_pref_nf.assign(n + 1, 0);
+        ix.gap_last_fill.assign(n + 1, UINT32_MAX);
+        ix.gap_run_start.assign(n, 0);
+        bool run_active = false;
+        float run_col[3] = {0, 0, 0};
+        u32 run_start = 0;
+        for (size_t i = 0; i < n; i++) {
+            const PlanOp &o = p.ops[i];
+            const bool fill = o.kind == PL_Fill && o.state < p.states.size();
+            const bool transparent_text = o.kind == PL_Text && p.tcache_cls[i] != u8(TX_Dust);
+            const bool nf = !fill && !transparent_text;
+            ix.gap_pref_nf[i + 1] = ix.gap_pref_nf[i] + (nf ? 1u : 0u);
+            ix.gap_last_fill[i + 1] = fill ? u32(i) : ix.gap_last_fill[i];
+            if (fill) {
+                const float *c = p.states[o.state].fill;
+                if (!run_active || std::memcmp(run_col, c, sizeof run_col) != 0) run_start = u32(i);
+                run_active = true;
+                std::copy(c, c + 3, run_col);
+                ix.gap_run_start[i] = run_start;
+            } else if (!transparent_text) {
+                run_active = false;
+                ix.gap_run_start[i] = u32(i);
+            }
+        }
+        ix.gap_bytes = ix.gap_pref_nf.size() * sizeof(u32) + ix.gap_last_fill.size() * sizeof(u32) +
+                       ix.gap_run_start.size() * sizeof(u32);
+        ix.gap_ready = true;
+    }
+
     static bool plan_path_is_dot_stroke(const Plan &p, const PlanOp &o) {
         if (o.d == 0 || o.d > p.pverbs.size() || o.c > p.pverbs.size() - o.d) return false;
         if (o.b == 0 || o.a > p.ppts.size() || o.b > p.ppts.size() - o.a) return false;
@@ -3013,11 +3086,17 @@ public:
             }
         }
         p->nclip = p->clips.size();
+        // Retained fonts (embedded TrueType/CFF buffers and the current glyph caches) live as long as the plan.
+        // Lazy outline decodes performed by later replays at other scales are not re-accounted.
+        for (const auto &fp : p->fonts)
+            if (fp) bytes += fp->retained_bytes();
         if (getenv("PARROCHA_TILES") != nullptr) {
             plan_index_build(*p);
             bytes += p->index.bytes;
             plan_build_text_cache(doc_, *p, base, w, h);
             bytes += p->tcache_bytes;
+            plan_build_gap_index(*p);
+            bytes += p->index.gap_bytes;
             plan_build_stroke_cache(doc_, *p, base, w, h);
             bytes += p->scache_bytes;
         }
@@ -3092,7 +3171,6 @@ public:
         const bool use_scache = tile_rect && p->scache_valid && !p->scache.empty() && mat_eq(base, p->scache_base) &&
                                 cv.w == p->scache_w && cv.h == p->scache_h;
         size_t cached_i = 0, scached_i = 0;
-        cv.queue_small_fills = true;
         Interp in(doc, cv);
         in.retain_ = false;
         in.replaying_ = true;
@@ -3121,6 +3199,47 @@ public:
             in.tm_pend_ = false;
         };
         size_t n_text_dust_skip = 0, n_text_sel = 0;
+        // Filtered replay culls paint ops whose bbox misses the tile. Track the Canvas queue/colour-run state a
+        // full render would have after those culled ops and replay it as at most one Break before the next kept op.
+        bool gap_any = false, gap_nonfill = false, gap_has_fill = false, gap_all_same = true;
+        float gap_fill_col[3] = {0, 0, 0}, gap_last_fill_col[3] = {0, 0, 0};
+        auto reset_gap = [&]() {
+            gap_any = gap_nonfill = gap_has_fill = false;
+            gap_all_same = true;
+        };
+        auto add_gap_range = [&](size_t L, size_t R) {
+            if (L >= R) return;
+            const PlanIndex &ix = p->index;
+            if (!ix.gap_ready) return;
+            if (ix.gap_pref_nf[R] != ix.gap_pref_nf[L]) gap_nonfill = gap_any = true;
+            const u32 lf = ix.gap_last_fill[R];
+            if (lf != UINT32_MAX && lf >= L) {
+                const PlanOp &fo = p->ops[lf];
+                const PlanState &sk = p->states[fo.state];
+                const u32 rs = ix.gap_run_start[lf];
+                const bool all_same = ix.gap_last_fill[rs] < L;  // no differently-coloured fill in [L, rs)
+                if (!gap_has_fill) {
+                    std::copy(sk.fill, sk.fill + 3, gap_fill_col);
+                    gap_all_same = all_same;
+                } else {
+                    gap_all_same = gap_all_same && all_same &&
+                                   std::memcmp(gap_fill_col, sk.fill, sizeof gap_fill_col) == 0;
+                }
+                std::copy(sk.fill, sk.fill + 3, gap_last_fill_col);
+                gap_has_fill = gap_any = true;
+            }
+        };
+        auto flush_gap = [&](const PlanOp *next) {
+            if (!gap_any) return;
+            if (next && next->kind == PL_Fill && next->state < p->states.size()) {
+                const PlanState &sk = p->states[next->state];
+                const bool all_same_as_next = gap_has_fill && gap_all_same &&
+                                              std::memcmp(gap_fill_col, sk.fill, sizeof gap_fill_col) == 0;
+                if (gap_nonfill || !all_same_as_next)
+                    in.defer_break(gap_has_fill ? gap_last_fill_col : nullptr, true, gap_has_fill);
+            }
+            reset_gap();
+        };
         auto paint_cached = [&](const PlanTextBatch &b) {
             std::shared_ptr<SpanMask> cl = b.clip >= 0 ? cms[size_t(b.clip)] : nullptr;
             in.defer_mask(b.mask, b.col, b.alpha, cl);
@@ -3166,8 +3285,23 @@ public:
                         }
                     }
                 }
-                if (skip_op) return true;
+                if (skip_op) {
+                    if (o.kind == PL_Fill && o.state < p->states.size()) {
+                        const PlanState &sk = p->states[o.state];
+                        if (!gap_has_fill) std::copy(sk.fill, sk.fill + 3, gap_fill_col);
+                        else if (gap_all_same && std::memcmp(gap_fill_col, sk.fill, sizeof gap_fill_col) != 0)
+                            gap_all_same = false;
+                        std::copy(sk.fill, sk.fill + 3, gap_last_fill_col);
+                        gap_has_fill = gap_any = true;
+                    } else if (o.kind == PL_Text) {
+                        if (optc == TX_Dust) gap_nonfill = gap_any = true;
+                    } else {
+                        gap_nonfill = gap_any = true;
+                    }
+                    return true;
+                }
             }
+            flush_gap(&o);
             switch (o.kind) {
             case PL_Flush:
                 in.flush_text();
@@ -3238,16 +3372,29 @@ public:
                 paint_cached(p->tcache[cached_i++]);
         };
         if (filtered && use_cache) {
-            // Compact tile replay: visit only the selected ops and the ops whose side effects (text flushes, dot
-            // batch boundaries, cached stroke triggers) must still be honoured, in ascending op order.
+            // Compact tile replay: visit only selected ops plus side-effect boundary ops, merging the culled
+            // gaps between them into at most one Canvas run-break command.
             std::vector<u32> todo = sel_ids;
             todo.insert(todo.end(), p->misc.begin(), p->misc.end());
             todo.insert(todo.end(), p->db_flush.begin(), p->db_flush.end());
             std::sort(todo.begin(), todo.end());
             todo.erase(std::unique(todo.begin(), todo.end()), todo.end());
+            size_t prev = SIZE_MAX;
             for (u32 oi : todo) {
+                const PlanOp &o = p->ops[oi];
                 paint_triggers(oi);
+                if (o.kind == PL_Text && use_cache && TextClass(p->tcache_cls[oi]) == TX_Outline) {
+                    prev = oi;  // cached outline text: painted by its batch mask trigger
+                    continue;
+                }
+                if (o.kind == PL_Fill || (!selected[oi] && o.kind != PL_Flush)) {
+                    const size_t L = prev == SIZE_MAX ? 0 : prev + 1;
+                    add_gap_range(L, oi);
+                } else {
+                    reset_gap();  // non-fill selected ops discard any pending fill-run state
+                }
                 if (!do_op(oi)) return false;
+                prev = oi;
             }
             paint_triggers(p->ops.size());
         } else {

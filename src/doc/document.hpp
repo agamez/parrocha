@@ -193,8 +193,12 @@ private:
     std::unordered_map<u64, std::shared_ptr<const std::vector<u8>>> shared_streams_;  // by data offset
     size_t shared_bytes_ = 0;
     std::mutex decoded_mu_;
-    std::unordered_map<u64, std::shared_ptr<const DecodedBuf>> decoded_;
-    std::deque<u64> decoded_order_;  // insertion order (oldest evicted first)
+    struct DecodedEntry {
+        std::shared_ptr<const DecodedBuf> buf;
+        std::list<u64>::iterator lru;
+    };
+    std::unordered_map<u64, DecodedEntry> decoded_;
+    std::list<u64> decoded_order_;  // front = least recently used (evicted first), back = most recent
     size_t decoded_bytes_ = 0;
     std::mutex plan_mu_;
     struct PlanEntry {

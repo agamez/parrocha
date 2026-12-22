@@ -832,7 +832,11 @@ std::shared_ptr<const Document::DecodedBuf> Document::decoded_cache_get(u64 key)
     if (!inflate_cache_enabled()) return nullptr;
     std::lock_guard<std::mutex> lk(decoded_mu_);
     auto it = decoded_.find(key);
-    return it == decoded_.end() ? nullptr : it->second;
+    if (it == decoded_.end()) return nullptr;
+    // Promote hits to MRU so hot streams survive eviction under cache pressure.
+    if (std::next(it->second.lru) != decoded_order_.end())
+        decoded_order_.splice(decoded_order_.end(), decoded_order_, it->second.lru);
+    return it->second.buf;
 }
 
 void Document::decoded_cache_put(u64 key, std::shared_ptr<const DecodedBuf> buf) {
@@ -844,12 +848,12 @@ void Document::decoded_cache_put(u64 key, std::shared_ptr<const DecodedBuf> buf)
         decoded_order_.pop_front();
         auto it = decoded_.find(old);
         if (it != decoded_.end()) {
-            decoded_bytes_ -= it->second->n;
+            decoded_bytes_ -= it->second.buf->n;
             decoded_.erase(it);
         }
     }
-    decoded_[key] = buf;
     decoded_order_.push_back(key);
+    decoded_[key] = DecodedEntry{buf, std::prev(decoded_order_.end())};
     decoded_bytes_ += buf->n;
     if (getenv("PARROCHA_TRAZA"))
         fprintf(stderr, "inflate cache: store %zu bytes (total %zu / %zu)\n", buf->n, decoded_bytes_, inflate_cache_budget());

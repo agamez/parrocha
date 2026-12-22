@@ -283,6 +283,16 @@ const GlyphPath *TrueTypeFont::glyph(u32 gid) {
     return p;
 }
 
+size_t TrueTypeFont::memory_bytes() const {
+    size_t b = sizeof(*this) + data_.capacity() + subs_.capacity() * sizeof(Sub) +
+               cache_.bucket_count() * sizeof(void *);
+    for (const auto &kv : cache_) {
+        if (!kv.second) continue;
+        b += sizeof(GlyphPath) + kv.second->verbs.capacity() + kv.second->pts.capacity() * sizeof(float);
+    }
+    return b;
+}
+
 // ---------------------------------------------------------------- CFF
 
 namespace {
@@ -501,6 +511,20 @@ const GlyphPath *CffFont::glyph(u32 gid) {
     GlyphPath *p = g.get();
     cache_[gid] = std::move(g);
     return p;
+}
+
+size_t CffFont::memory_bytes() const {
+    size_t b = sizeof(*this) + data_.capacity() + charstrings_.off.capacity() * sizeof(u32) +
+               gsubrs_.off.capacity() * sizeof(u32) + privs_.capacity() * sizeof(Priv) +
+               fd_select_.capacity() + charset_.capacity() * sizeof(u16) +
+               custom_.capacity() * sizeof(std::string) + cache_.bucket_count() * sizeof(void *);
+    for (const std::string &s : custom_) b += s.capacity();
+    for (const std::string &s : enc_) b += s.capacity();
+    for (const auto &kv : cache_) {
+        if (!kv.second) continue;
+        b += sizeof(GlyphPath) + kv.second->verbs.capacity() + kv.second->pts.capacity() * sizeof(float);
+    }
+    return b;
 }
 
 // Type 2 charstring interpreter (outline and width only; hints are skipped).
