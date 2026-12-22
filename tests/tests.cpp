@@ -415,6 +415,29 @@ static void tile_render() {
     if (!tile) { unlink(path); return; }
     CHECK(tile->w == 40 && tile->h == 28);
     CHECK(crop_eq(*full, *tile, 17, 23));
+    // Tile-addressable replay: a 4x4 grid of tiles reassembles byte-identically to the full render.
+    {
+        std::vector<u8> asmp(size_t(full->w) * size_t(full->h) * 3, 0);
+        int count = 0;
+        for (int ty = 0; ty < 4; ty++)
+            for (int tx = 0; tx < 4; tx++) {
+                int x0 = tx * full->w / 4, x1 = (tx + 1) * full->w / 4;
+                int y0 = ty * full->h / 4, y1 = (ty + 1) * full->h / 4;
+                if (x1 <= x0 || y1 <= y0) continue;
+                auto t = render_tile(**doc, *page, 64, x0, y0, x1, y1);
+                CHECK(t.has_value());
+                if (!t) continue;
+                CHECK(crop_eq(*full, *t, x0, y0));
+                for (int y = 0; y < t->h; y++)
+                    for (int x = 0; x < t->w; x++)
+                        for (int k = 0; k < 3; k++)
+                            asmp[(size_t(y0 + y) * full->w + (x0 + x)) * 3 + k] =
+                                t->rgb[(size_t(y) * t->w + x) * 3 + k];
+                count++;
+            }
+        CHECK(count >= 4);
+        CHECK(asmp == std::vector<u8>(full->rgb.begin(), full->rgb.end()));
+    }
     // TILES off: render_tile falls back to full-page crop and matches too.
     unsetenv("PARROCHA_TILES");
     auto tile_off = render_tile(**doc, *page, 64, 17, 23, 57, 51);
