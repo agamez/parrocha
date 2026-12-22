@@ -3258,7 +3258,12 @@ public:
             paint_triggers(p->ops.size());
         }
         double tloop = tr ? now() : 0;
-        if (!p->ops.empty()) in.stop_painter();
+        if (!p->ops.empty()) {
+            // A fresh render flushes the tail text/dot batch at the end of run_page(); a plan whose last ops
+            // left a batch active (e.g. dust text recorded without a trailing PL_Flush) must do the same.
+            in.flush_text();
+            in.stop_painter();
+        }
         double tops1 = tr ? now() : 0;
         if (tr && tile_rect)
             fprintf(stderr, "plan: tile timing clips %.4fs select %.4fs loop %.4fs stop %.4fs (sel fill %zu stroke %zu text %zu)\n",
@@ -5228,6 +5233,11 @@ private:
         if (oc_hidden_) return;
         if (rec_) { rec_stroke(); return; }
         if (recording_plan()) plan_record_stroke();
+        // Stroke patterns are not carried by PlanState; mark them unsafe before suppressing inner recording.
+        if (recording_plan() && g().stroke_pattern) plan_mark_unsafe();
+        // Like show_text(): flush_text() calls inside the stroke (dot_stroke's pending-text flush) must not
+        // interleave PL_Flush after the recorded PL_Stroke; replay performs the same internal flushes.
+        PlanSuppress plan_guard(plan_suppress_);
         if (dot_stroke()) return;
         flush_text();
         stats.strokes++;
@@ -6127,9 +6137,14 @@ private:
                 if (painter_ && !tb_other && !no_text_defer_) {
                     if (fe->dust_left != 0) {
                         if (fe->dust_left < 0) {
+                            // Count drawable codes from names/cmap only: glyph_for() would decode every glyph
+                            // outline on the first dust string (up to 256 outlines even for a one-char string).
                             int cnt = 0;
-                            for (int c = 0; c < 256; c++)
-                                if (!fe->names[c].empty() && !fe->dust_have[c] && fe->glyph_for((unsigned char)c)) cnt++;
+                            for (int c = 0; c < 256; c++) {
+                                if (fe->dust_have[c]) continue;
+                                const bool drawable = fe->tt ? fe->gid[c] != 0 : !fe->names[c].empty();
+                                if (drawable) cnt++;
+                            }
                             fe->dust_left = cnt;
                         }
                         for (unsigned char ch : str) {
