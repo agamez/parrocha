@@ -324,6 +324,124 @@ static void retained_plan() {
     unlink(path);
 }
 
+// Assembles a PDF from numbered object bodies (no compression) and returns its bytes.
+static std::string assemble_pdf(const std::vector<std::string> &objs) {
+    std::string out = "%PDF-1.4\n";
+    std::vector<size_t> offs;
+    for (size_t i = 0; i < objs.size(); i++) {
+        offs.push_back(out.size());
+        out += std::to_string(i + 1) + " 0 obj\n" + objs[i] + "\nendobj\n";
+    }
+    size_t xref = out.size();
+    out += "xref\n0 " + std::to_string(objs.size() + 1) + "\n";
+    out += "0000000000 65535 f \n";
+    for (size_t o : offs) {
+        char b[32];
+        snprintf(b, sizeof b, "%010zu 00000 n \n", o);
+        out += b;
+    }
+    out += "trailer\n<< /Size " + std::to_string(objs.size() + 1) + " /Root 1 0 R >>\nstartxref\n" +
+           std::to_string(xref) + "\n%%EOF\n";
+    return out;
+}
+
+static std::string stream_obj(const std::string &extra, const std::string &data) {
+    return "<< " + extra + " /Length " + std::to_string(data.size()) + " >>\nstream\n" + data + "endstream";
+}
+
+// Two pages sharing one Form XObject that paints fills and text.
+static std::string form_pdf() {
+    const std::string c1 = "q 1 0 0 1 5 5 cm /Fm1 Do Q 0 0 1 rg 120 10 60 50 re f\n";
+    const std::string c2 = "0 0.6 0 rg 20 120 70 40 re f q 1 0 0 1 10 20 cm /Fm1 Do Q\n";
+    const std::string fm = "q 0.8 0.2 0.1 rg 10 10 70 30 re f 0.1 0.4 0.7 rg 20 50 60 30 re f "
+                           "BT /F1 12 Tf 10 82 Td (Form text) Tj ET Q\n";
+    std::vector<std::string> objs;
+    objs.push_back("<< /Type /Catalog /Pages 2 0 R >>");
+    objs.push_back("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R "
+                   "/Resources << /XObject << /Fm1 7 0 R >> >> >>");
+    objs.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R "
+                   "/Resources << /XObject << /Fm1 7 0 R >> >> >>");
+    objs.push_back(stream_obj("", c1));
+    objs.push_back(stream_obj("", c2));
+    objs.push_back(stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+                              "/Resources << /Font << /F1 8 0 R >> >>",
+                              fm));
+    objs.push_back("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    return assemble_pdf(objs);
+}
+
+// Shared helper for the form/pattern/image retention tests: flags OFF reference at 64 and 96, then flags ON
+// interprets once per page and replays each page byte-identically at the same scale and across scales.
+static void retained_op_roundtrip(const std::string &pdf, const char *tag) {
+    char path[] = "/tmp/parrocha_op_test_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    CHECK(write(fd, pdf.data(), pdf.size()) == ssize_t(pdf.size()));
+    close(fd);
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_TILES");
+    unsetenv("PARROCHA_INFLATECACHE");
+    auto doc0 = Document::open(path);
+    CHECK(doc0 && (*doc0)->page_count() == 2);
+    if (!doc0) { unlink(path); return; }
+    auto r0 = [&](int pg, int side, Pixmap *out) {
+        auto pi = (*doc0)->page(pg);
+        CHECK(pi.has_value());
+        if (!pi) return;
+        auto px = render_page(**doc0, *pi, side);
+        CHECK(px.has_value());
+        if (px) *out = std::move(*px);
+    };
+    Pixmap off0_64, off0_96, off1_64;
+    r0(0, 64, &off0_64);
+    r0(0, 96, &off0_96);
+    r0(1, 64, &off1_64);
+
+    setenv("PARROCHA_RETAIN", "1", 1);
+    setenv("PARROCHA_INFLATECACHE", "1", 1);
+    auto doc = Document::open(path);
+    CHECK(doc.has_value());
+    if (!doc) { unlink(path); return; }
+    auto p0 = (*doc)->page(0);
+    auto p1 = (*doc)->page(1);
+    CHECK(p0.has_value() && p1.has_value());
+    if (!p0 || !p1) { unlink(path); return; }
+    const u64 i0 = plan_interpret_count(), rp0 = plan_replay_count();
+    auto first0 = render_page(**doc, *p0, 64);
+    CHECK(first0.has_value());
+    if (!first0) { unlink(path); return; }
+    CHECK(first0->rgb == off0_64.rgb);
+    CHECK(plan_interpret_count() == i0 + 1 && plan_replay_count() == rp0);
+    auto second0 = render_page(**doc, *p0, 64);
+    CHECK(second0.has_value());
+    if (!second0) { unlink(path); return; }
+    CHECK(second0->rgb == off0_64.rgb);
+    CHECK(plan_interpret_count() == i0 + 1 && plan_replay_count() == rp0 + 1);
+    auto first1 = render_page(**doc, *p1, 64);
+    CHECK(first1.has_value());
+    if (!first1) { unlink(path); return; }
+    CHECK(first1->rgb == off1_64.rgb);
+    CHECK(plan_interpret_count() == i0 + 2 && plan_replay_count() == rp0 + 1);
+    auto second1 = render_page(**doc, *p1, 64);
+    CHECK(second1.has_value());
+    if (!second1) { unlink(path); return; }
+    CHECK(second1->rgb == off1_64.rgb);
+    CHECK(plan_interpret_count() == i0 + 2 && plan_replay_count() == rp0 + 2);
+    auto cross0 = render_page(**doc, *p0, 96);
+    CHECK(cross0.has_value());
+    if (!cross0) { unlink(path); return; }
+    CHECK(cross0->rgb == off0_96.rgb);
+    CHECK(plan_interpret_count() == i0 + 2 && plan_replay_count() == rp0 + 3);
+    (void)tag;
+    unsetenv("PARROCHA_RETAIN");
+    unsetenv("PARROCHA_INFLATECACHE");
+    unlink(path);
+}
+
+static void retained_form() { retained_op_roundtrip(form_pdf(), "form"); }
+
 // Larger multi-page vector PDF for the cross-page plan LRU test: each page has `fills` small rects with
 // distinct colours so the recorded plan has many distinct states.
 static std::string multi_pdf(int npages, int fills) {
@@ -525,6 +643,7 @@ int main() {
     lexer();
     inflate_tests();
     retained_plan();
+    retained_form();
     tile_render();
     plan_lru();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
