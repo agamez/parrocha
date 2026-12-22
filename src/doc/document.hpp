@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <deque>
+#include <list>
+#include <unordered_set>
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -111,8 +113,16 @@ public:
     void decoded_cache_put(u64 key, std::shared_ptr<const DecodedBuf> buf);
 
     // Retained per-page render plans (opaque, owned by the content interpreter; PARROCHA_RETAIN=1).
+    // Document-wide LRU cache: total bytes capped by PARROCHA_PLAN_MB (default 2048 MiB); the per-plan byte
+    // admission cap (PARROCHA_RETAIN_MB) is enforced by the interpreter before calling set_page_plan.
     std::shared_ptr<void> page_plan(u64 key);
-    void set_page_plan(u64 key, std::shared_ptr<void> plan);
+    void set_page_plan(u64 key, std::shared_ptr<void> plan, size_t bytes = 0);
+    void touch_page_plan(u64 key);
+    size_t plan_cache_bytes();
+    u64 plan_eviction_count();
+    size_t plan_page_count();
+    bool plan_known_unretainable(u64 key);
+    void set_plan_unretainable(u64 key, bool v);
 
     const Obj &root() const { return root_; }
     i64 page_count() const { return page_count_; }
@@ -187,7 +197,16 @@ private:
     std::deque<u64> decoded_order_;  // insertion order (oldest evicted first)
     size_t decoded_bytes_ = 0;
     std::mutex plan_mu_;
-    std::unordered_map<u64, std::shared_ptr<void>> page_plans_;
+    struct PlanEntry {
+        std::shared_ptr<void> plan;
+        size_t bytes = 0;
+        std::list<u64>::iterator lru;
+    };
+    std::unordered_map<u64, PlanEntry> page_plans_;
+    std::list<u64> plan_lru_;  // front = most recently recorded/replayed
+    size_t plan_bytes_ = 0;
+    u64 plan_evictions_ = 0;
+    std::unordered_set<u64> plan_unretainable_;
     Obj trailer_;
     Obj root_, pages_root_;
     i64 page_count_ = 0;

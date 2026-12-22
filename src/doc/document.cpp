@@ -855,16 +855,89 @@ void Document::decoded_cache_put(u64 key, std::shared_ptr<const DecodedBuf> buf)
         fprintf(stderr, "inflate cache: store %zu bytes (total %zu / %zu)\n", buf->n, decoded_bytes_, inflate_cache_budget());
 }
 
+static size_t plan_cache_budget() {
+    size_t mb = 2048;  // default: document-wide retained-plan memory
+    if (const char *e = getenv("PARROCHA_PLAN_MB")) {
+        long v = atol(e);
+        if (v > 0) mb = size_t(v);
+    }
+    return mb << 20;
+}
+
 std::shared_ptr<void> Document::page_plan(u64 key) {
     std::lock_guard<std::mutex> lk(plan_mu_);
     auto it = page_plans_.find(key);
-    return it == page_plans_.end() ? nullptr : it->second;
+    return it == page_plans_.end() ? nullptr : it->second.plan;
 }
 
-void Document::set_page_plan(u64 key, std::shared_ptr<void> plan) {
+void Document::set_page_plan(u64 key, std::shared_ptr<void> plan, size_t bytes) {
     std::lock_guard<std::mutex> lk(plan_mu_);
-    if (plan) page_plans_[key] = std::move(plan);
-    else page_plans_.erase(key);
+    const auto old = page_plans_.find(key);
+    if (old != page_plans_.end()) {
+        plan_bytes_ -= old->second.bytes;
+        plan_lru_.erase(old->second.lru);
+        page_plans_.erase(old);
+    }
+    if (!plan) return;
+    const size_t budget = plan_cache_budget();
+    if (bytes > budget) {
+        if (getenv("PARROCHA_TRAZA"))
+            fprintf(stderr, "plan cache: not retained (%zu bytes exceeds PARROCHA_PLAN_MB budget %zu)\n", bytes, budget);
+        return;
+    }
+    while (plan_bytes_ + bytes > budget && !plan_lru_.empty()) {
+        const u64 oldk = plan_lru_.back();
+        plan_lru_.pop_back();
+        auto it = page_plans_.find(oldk);
+        if (it != page_plans_.end()) {
+            plan_bytes_ -= it->second.bytes;
+            plan_evictions_++;
+            if (getenv("PARROCHA_TRAZA"))
+                fprintf(stderr, "plan cache: lru evict page %llu (%zu bytes, total %zu -> %zu / %zu)\n",
+                        (unsigned long long)oldk, it->second.bytes, plan_bytes_ + it->second.bytes, plan_bytes_, budget);
+            page_plans_.erase(it);
+        }
+    }
+    plan_lru_.push_front(key);
+    page_plans_.emplace(key, PlanEntry{std::move(plan), bytes, plan_lru_.begin()});
+    plan_unretainable_.erase(key);
+    plan_bytes_ += bytes;
+    if (getenv("PARROCHA_TRAZA"))
+        fprintf(stderr, "plan cache: store page %llu (%zu bytes, total %zu / %zu)\n", (unsigned long long)key, bytes,
+                plan_bytes_, budget);
+}
+
+void Document::touch_page_plan(u64 key) {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    auto it = page_plans_.find(key);
+    if (it == page_plans_.end()) return;
+    plan_lru_.splice(plan_lru_.begin(), plan_lru_, it->second.lru);
+}
+
+size_t Document::plan_cache_bytes() {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    return plan_bytes_;
+}
+
+u64 Document::plan_eviction_count() {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    return plan_evictions_;
+}
+
+size_t Document::plan_page_count() {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    return page_plans_.size();
+}
+
+bool Document::plan_known_unretainable(u64 key) {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    return plan_unretainable_.count(key) != 0;
+}
+
+void Document::set_plan_unretainable(u64 key, bool v) {
+    std::lock_guard<std::mutex> lk(plan_mu_);
+    if (v) plan_unretainable_.insert(key);
+    else plan_unretainable_.erase(key);
 }
 
 std::shared_ptr<const std::vector<u8>> Document::stream_data_shared(const Obj &so) {
